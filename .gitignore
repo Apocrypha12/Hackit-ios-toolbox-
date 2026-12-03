@@ -13,3 +13,6 @@ patches/*.plist.bak
 tests/run_tests
 tests/run_mock_tests
 tests/chip_db_canary.bin
+tests/test_nonce_fidelity
+tests/test_preflight
+*.bak
