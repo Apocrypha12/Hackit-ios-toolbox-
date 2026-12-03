@@ -11,7 +11,7 @@ static const char k_script[] =
 "DEV=/dev/disk0s1s1\n"
 "DATA=/dev/disk0s1s2\n"
 "apfs_snapshot list \"$DEV\" || true\n"
-"apfs_snapshot delete_all \"$DEV\" 2>/dev/null || true\n"
+"apfs_snapshot delete_all \"$DEV\"\n"
 "mount -o rw,noatime \"$DEV\" \"$MNT\"\n"
 "mkdir -p /mnt2\n"
 "mount -o rw,noatime \"$DATA\" /mnt2 || { echo 'DATA_MOUNT_FAILED' >&2; exit 2; }\n"

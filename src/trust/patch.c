@@ -179,7 +179,27 @@ int patch_apply(const char *target, const struct patch_set *s, int dry_run)
     log_info("patching %s (%s: %s)", target, s->build, s->description);
 
     if (patch_verify(target, s) != 0) {
-        log_error("verification failed — build mismatch or already patched");
+        FILE *f = fopen(target, "rb");
+        int already = (f != NULL && s->n_ops > 0);
+        if (f) {
+            for (size_t i = 0; i < s->n_ops; i++) {
+                const struct patch_op *op = &s->ops[i];
+                uint8_t *buf = malloc(op->replace_len);
+                if (!buf) { already = 0; break; }
+                fseek(f, (long)op->offset, SEEK_SET);
+                if (fread(buf, 1, op->replace_len, f) != op->replace_len
+                    || memcmp(buf, op->replace, op->replace_len) != 0)
+                    already = 0;
+                free(buf);
+                if (!already) break;
+            }
+            fclose(f);
+        }
+        if (already) {
+            log_info("%s is already patched", target);
+            return 0;
+        }
+        log_error("verification failed — build mismatch");
         return -1;
     }
     if (dry_run) { log_info("dry run: %zu ops verified, nothing written", s->n_ops); return 0; }
@@ -244,11 +264,11 @@ int patch_gen(const char *old_path, const char *new_path,
         long ctx = start - GEN_CONTEXT;
         if (ctx < 0) ctx = 0;
         char *ex = malloc(((size_t)(end - ctx)) * 2 + 1);
-        char *rp = malloc(((size_t)(end - start)) * 2 + 1);
+        char *rp = malloc(((size_t)(end - ctx)) * 2 + 1);
         for (long k = ctx; k < end; k++) sprintf(ex + (k - ctx) * 2, "%02x", ba[k]);
         ex[(end - ctx) * 2] = 0;
-        for (long k = start; k < end; k++) sprintf(rp + (k - start) * 2, "%02x", bb[k]);
-        rp[(end - start) * 2] = 0;
+        for (long k = ctx; k < end; k++) sprintf(rp + (k - ctx) * 2, "%02x", bb[k]);
+        rp[(end - ctx) * 2] = 0;
 
         plist_t op = plist_new_dict();
         plist_dict_set_item(op, "Offset", plist_new_uint((uint64_t)ctx));

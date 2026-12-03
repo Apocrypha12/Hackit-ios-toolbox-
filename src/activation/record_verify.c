@@ -48,7 +48,7 @@ static int verify_sig(const char *chain_pem, const char *sig, size_t siglen,
         EVP_PKEY *pk = X509_get_pubkey(sk_X509_value(chain, 0));
         if (pk) {
             EVP_MD_CTX *md = EVP_MD_CTX_new();
-            ok = (EVP_DigestVerifyInit(md, NULL, EVP_sha1(), NULL, pk) == 1
+            ok = (EVP_DigestVerifyInit(md, NULL, EVP_sha256(), NULL, pk) == 1
                   && EVP_DigestVerify(md, (const uint8_t *)sig, siglen,
                                       (const uint8_t *)payload, paylen) == 1) ? 0 : -1;
             EVP_MD_CTX_free(md);
