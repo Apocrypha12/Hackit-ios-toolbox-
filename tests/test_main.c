@@ -26,6 +26,7 @@
  * shared test_framework.h header does not need to be edited. */
 void run_env_config_tests(void);
 void run_trustcache_tests(void);
+void run_manifest_tests(void);
 
 int g_passes   = 0;
 int g_failures = 0;
@@ -52,6 +53,7 @@ int main(void)
     run_ssh_jailbreak_tests();
     run_env_config_tests();
     run_trustcache_tests();
+    run_manifest_tests();
     run_path_a_integration_tests();
     run_path_b_integration_tests();
 

@@ -108,13 +108,14 @@ CHIP_DB_CANARY_BIN = tests/chip_db_canary.bin
 # ------------------------------------------------------------------ #
 
 TEST_UNITS  = src/device/chip_db.c src/bypass/bypass.c src/util/log.c \
-              src/util/env_config.c src/trust/trustcache.c
+              src/util/env_config.c src/trust/trustcache.c src/trust/manifest.c
 
 # Sections linked by both `make test` (hw-independent) and `make test-mocks`.
 TEST_SECT_CORE = tests/test_main.c tests/test_parsing.c tests/test_chip_db.c \
                  tests/test_bypass_probe.c tests/test_constants.c \
                  tests/test_cert_extract.c tests/test_signer.c \
-                 tests/test_env_config.c tests/test_trustcache.c
+                 tests/test_env_config.c tests/test_trustcache.c \
+                 tests/test_manifest.c
 
 # Sections that require the mocked hardware libraries -- only used by
 # `make test-mocks`.  Include stub definitions of their entry points in
@@ -125,7 +126,7 @@ TEST_SECT_MOCK = tests/test_ramdisk.c tests/test_ssh_jailbreak.c
 TEST_SECT     = $(TEST_SECT_CORE) $(TEST_SECT_MOCK)
 TEST_TARGET   = tests/run_tests
 TEST_CFLAGS   = $(CFLAGS) -Iinclude -Itests -DUNIT_TEST
-TEST_LIBS     = $(shell pkg-config --libs openssl 2>/dev/null || echo -lcrypto)
+TEST_LIBS     = $(shell pkg-config --libs openssl libplist-2.0 2>/dev/null || echo -lcrypto -lplist-2.0)
 
 test: $(TEST_TARGET)
 	@echo "=== Running hw-independent tests ==="
