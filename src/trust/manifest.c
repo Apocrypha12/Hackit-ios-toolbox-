@@ -40,7 +40,7 @@ plist_t manifest_identity(plist_t bm, uint32_t cpid, uint32_t bdid, const char *
     for (uint32_t i = 0; i < n; i++) {
         plist_t id = plist_array_get_item(ids, i);
         if (as_uint(id, "ApChipID") != cpid) continue;
-        if (as_uint(id, "ApBoardID") != bdid) continue;
+        if (bdid && as_uint(id, "ApBoardID") != bdid) continue;
         plist_t pt = plist_dict_get_item(id, "ProductType");
         if (pt && product) {
             char *s = NULL; plist_get_string_val(pt, &s);

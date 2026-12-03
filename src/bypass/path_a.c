@@ -310,8 +310,8 @@ int pa_run(const struct pa_opts *o)
             state_close(g_lock);
             return fail(pf.reason, EX_PREFLIGHT);
         }
-        g_st.cpid = pf.chip->cpid;
-        g_st.bdid = pf.chip->bdid;
+        g_st.cpid = pf.cpid;
+        g_st.bdid = pf.bdid;
 
         struct device_info di;
         if (device_info_get(o->udid, &di) != 0) { state_close(g_lock); return fail("device info failed", EX_DEVICE); }

@@ -15,6 +15,8 @@ enum pf_verdict {
 struct pf_result {
     enum pf_verdict verdict;
     const struct chip_db_entry *chip;
+    uint32_t cpid;
+    uint32_t bdid;
     uint32_t ios_major;
     bool passcode_ever_set;
     char reason[192];

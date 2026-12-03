@@ -41,6 +41,8 @@ int pf_evaluate(struct pf_result *out, const char *udid)
         return -1;
     }
     out->chip = chip;
+    out->cpid = di.cpid;
+    out->bdid = di.bdid;
 
     switch (chip->cls) {
     case EXPLOIT_LIMERA1N:
