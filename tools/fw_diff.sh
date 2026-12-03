@@ -15,11 +15,23 @@ fetch() {
     local build=$1 tag=$2 work="$OUT/work-$2"
     local url; url=$(url_for "$build")
     [ -n "$url" ] || { echo "no download URL for $build; place it at $OUT/$tag.bin" >&2; return 1; }
-    curl -fL --progress-bar "$url" -o "$OUT/$tag.ipsw"
+    mkdir -p "$work"
 
-    mkdir -p "$work"; unzip -o -q "$OUT/$tag.ipsw" -d "$work"
+    if command -v ipsw >/dev/null; then
+        ipsw extract --remote --files --ranged \
+            --pattern '^/usr/libexec/mobileactivationd$' "$url" -o "$work"
+        local bin
+        bin=$(find "$work" -name mobileactivationd -type f | head -1)
+        [ -n "$bin" ] || { echo "mobileactivationd not extracted for $build" >&2; return 1; }
+        cp "$bin" "$OUT/$tag.bin"
+        rm -rf "$work"
+        return 0
+    fi
+
+    curl -fL --progress-bar "$url" -o "$OUT/$tag.ipsw"
+    unzip -o -q "$OUT/$tag.ipsw" -d "$work"
     local dmg; dmg=$(find "$work" -maxdepth 1 -name '*.dmg' | head -1)
-    [ -n "$dmg" ] || { echo "no rootfs dmg in $build" >&2; return 1; }
+    [ -n "$dmg" ] || { echo "no rootfs dmg in $build (install blacktop/ipsw for .dmg.aea)" >&2; return 1; }
     mkdir -p "$work/mnt"
     sudo mount -o loop,ro "$dmg" "$work/mnt"
     sudo cp "$work/mnt/usr/libexec/mobileactivationd" "$OUT/$tag.bin"
