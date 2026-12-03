@@ -21,6 +21,8 @@ YELLOW="\033[1;33m"
 CYAN="\033[0;36m"
 NC="\e[0m"
 
+export TERMINFO=/usr/share/terminfo
+
 
 ###########################
 #ROOT PRIVILEGES
@@ -61,22 +63,32 @@ echo " ********************** iOS Hacktivation Toolkit **********************"
 echo -e " **********************************************************************$NC"
 echo -e " [+]$GREEN    This software is maintained by Codesecure codesecure.org$NC    [+]"
 
-ActivationState=$(ideviceinfo | grep ActivationState: | awk '{print $NF}')
-DeviceName=$(ideviceinfo | grep DeviceName | awk '{print $NF}')
-UniqueDeviceID=$(ideviceinfo | grep UniqueDeviceID | awk '{print $NF}')
-SerialNumber=$(ideviceinfo | grep -w SerialNumber | awk '{print $NF}')
-ProductType=$(ideviceinfo | grep ProductType | awk '{print $NF}')
-ProductVersion=$(ideviceinfo | grep ProductVersion | awk '{print $NF}')
+ActivationState=$(ideviceinfo 2>/dev/null | grep ActivationState: | awk '{print $NF}')
+DeviceName=$(ideviceinfo 2>/dev/null | grep DeviceName | awk '{print $NF}')
+UniqueDeviceID=$(ideviceinfo 2>/dev/null | grep UniqueDeviceID | awk '{print $NF}')
+SerialNumber=$(ideviceinfo 2>/dev/null | grep -w SerialNumber | awk '{print $NF}')
+ProductType=$(ideviceinfo 2>/dev/null | grep ProductType | awk '{print $NF}')
+ProductVersion=$(ideviceinfo 2>/dev/null | grep ProductVersion | awk '{print $NF}')
 
-if test -z "$ActivationState" 
-then
-      echo ' ----------------------------------------------------------------------'
-      echo -e "$RED			CANNOT CONNECT TO DEVICE$NC           "
-      echo ' ----------------------------------------------------------------------'
-else
+if test -n "$ActivationState"; then
       echo ' ----------------------------------------------------------------------'
       echo -e "$GREEN Serial Number : $SerialNumber $NC$GREEN Device : $ProductType $NC$GREEN Firmware : $ProductVersion $NC"
       echo ' ----------------------------------------------------------------------'
+else
+      irec_out=$(irecovery -q 2>/dev/null)
+      if test -n "$irec_out"; then
+            dfu_mode=$(echo "$irec_out" | grep "^MODE:" | cut -d: -f2 | xargs)
+            dfu_prod=$(echo "$irec_out" | grep "^PRODUCT:" | cut -d: -f2 | xargs)
+            dfu_name=$(echo "$irec_out" | grep "^NAME:" | cut -d: -f2 | xargs)
+            dfu_ecid=$(echo "$irec_out" | grep "^ECID:" | cut -d: -f2 | xargs)
+            echo ' ----------------------------------------------------------------------'
+            echo -e "$YELLOW Status : Mode [$dfu_mode] $NC$GREEN Device : $dfu_prod ($dfu_name) $NC$GREEN ECID : $dfu_ecid $NC"
+            echo ' ----------------------------------------------------------------------'
+      else
+            echo ' ----------------------------------------------------------------------'
+            echo -e "$RED			CANNOT CONNECT TO DEVICE$NC           "
+            echo ' ----------------------------------------------------------------------'
+      fi
 fi
 
 echo -e "$YELLOW Select an option from the menu : $NC"
@@ -97,25 +109,24 @@ read -p " Choose >  " ch
 
 if [ $ch = 1 ]; then
 
-echo "deb https://assets.checkra.in/debian /" | sudo tee -a /etc/apt/sources.list
-apt-key adv --fetch-keys https://assets.checkra.in/debian/archive.key
+if [ ! -f /etc/apt/sources.list.d/checkra1n.list ]; then
+    echo "deb https://assets.checkra.in/debian /" | sudo tee /etc/apt/sources.list.d/checkra1n.list
+fi
+if command -v apt-key >/dev/null 2>&1; then
+    apt-key adv --fetch-keys https://assets.checkra.in/debian/archive.key 2>/dev/null || true
+fi
 apt update
-apt install -y python libtool-bin libcurl4-openssl-dev libplist-dev libzip-dev openssl libssl-dev  libcurl4-openssl-dev libimobiledevice-dev libusb-1.0-0-dev libreadline-dev build-essential git make autoconf automake libxml2-dev libtool pkg-config checkra1n sshpass checkinstall
-git clone 'https://github.com/libimobiledevice/libirecovery'
-git clone 'https://github.com/libimobiledevice/libideviceactivation.git'
-git clone 'https://github.com/libimobiledevice/idevicerestore'
-git clone 'https://github.com/libimobiledevice/usbmuxd'
-git clone 'https://github.com/libimobiledevice/libimobiledevice'
-git clone 'https://github.com/libimobiledevice/libusbmuxd'
-git clone 'https://github.com/libimobiledevice/libplist'
-git clone 'https://github.com/rcg4u/iphonessh.git'
-cd ./libplist && ./autogen.sh --without-cython && sudo make install && cd ..
-cd ./libusbmuxd && ./autogen.sh && sudo make install && cd ..
-cd ./libimobiledevice && ./autogen.sh --without-cython && sudo make install && cd ..
-cd ./usbmuxd && ./autogen.sh && sudo make install && cd ..
-cd ./libirecovery && ./autogen.sh && sudo make install && cd ..
-cd ./idevicerestore && ./autogen.sh && sudo make install && cd ..
-cd ./libideviceactivation/ && ./autogen.sh && sudo make && sudo make install && cd ..
+apt install -y python2 python3 libtool-bin libcurl4-openssl-dev libplist-dev libzip-dev openssl libssl-dev libimobiledevice-dev libusb-1.0-0-dev libreadline-dev build-essential git make autoconf automake libxml2-dev libtool pkg-config sshpass checkinstall libusbmuxd-dev libusbmuxd-tools usbmuxd ideviceinstaller idevicerestore
+
+[ -d "libirecovery" ] || git clone 'https://github.com/libimobiledevice/libirecovery'
+[ -d "libideviceactivation" ] || git clone 'https://github.com/libimobiledevice/libideviceactivation.git'
+[ -d "idevicerestore" ] || git clone 'https://github.com/libimobiledevice/idevicerestore'
+[ -d "usbmuxd" ] || git clone 'https://github.com/libimobiledevice/usbmuxd'
+[ -d "libimobiledevice" ] || git clone 'https://github.com/libimobiledevice/libimobiledevice'
+[ -d "libusbmuxd" ] || git clone 'https://github.com/libimobiledevice/libusbmuxd'
+[ -d "libplist" ] || git clone 'https://github.com/libimobiledevice/libplist'
+[ -d "iphonessh" ] || git clone 'https://github.com/rcg4u/iphonessh.git'
+
 sudo ldconfig
 continueOrExit
 
@@ -134,7 +145,10 @@ continueOrExit
 
 elif [ $ch = 3 ]; then
 
-checkra1n
+echo -e "$YELLOW[*] Temporarily pausing usbmuxd to prevent USB contention during exploit...$NC"
+systemctl stop usbmuxd >/dev/null 2>&1 || pkill -9 usbmuxd >/dev/null 2>&1
+TERM=xterm checkra1n -c -v
+systemctl start usbmuxd >/dev/null 2>&1 || true
 continueOrExit
 
 ###########################
@@ -163,7 +177,7 @@ elif [ $ch = 6 ]; then
 echo ""
 rm ~/.ssh/known_hosts >/dev/null 2>&1
 pgrep -f 'tcprelay.py' | xargs kill >/dev/null 2>&1
-python iphonessh/python-client/tcprelay.py -t 44:2222 >/dev/null 2>&1 &
+(python2 iphonessh/python-client/tcprelay.py -t 44:2222 2>/dev/null || python iphonessh/python-client/tcprelay.py -t 44:2222) >/dev/null 2>&1 &
 sleep 2
 sshpass -p 'alpine' ssh -o StrictHostKeyChecking=no root@localhost -p 2222 mount -o rw,union,update /
 sshpass -p 'alpine' ssh -o StrictHostKeyChecking=no root@localhost -p 2222
