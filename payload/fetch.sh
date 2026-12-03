@@ -4,10 +4,12 @@ cd "$(dirname "$0")"
 mkdir -p .cache
 
 if [ ! -f .cache/checkm8_arm64.bin ]; then
-    if [ -f /home/kali/agent-os/iOS-Hacktivation-Toolkit/tools/ipwndfu/bin/checkm8_arm64.bin ]; then
-        cp /home/kali/agent-os/iOS-Hacktivation-Toolkit/tools/ipwndfu/bin/checkm8_arm64.bin .cache/
+    if [ -n "${TR4MPASS_CHECKM8_BIN:-}" ] && [ -f "$TR4MPASS_CHECKM8_BIN" ]; then
+        cp "$TR4MPASS_CHECKM8_BIN" .cache/checkm8_arm64.bin
+    elif [ -f ../tools/ipwndfu/bin/checkm8_arm64.bin ]; then
+        cp ../tools/ipwndfu/bin/checkm8_arm64.bin .cache/checkm8_arm64.bin
     else
-        echo "Error: checkm8_arm64.bin not found" >&2
+        echo "Error: checkm8_arm64.bin not found (set TR4MPASS_CHECKM8_BIN or place in payload/.cache/)" >&2
         exit 1
     fi
 fi
