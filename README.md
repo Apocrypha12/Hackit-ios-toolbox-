@@ -1,7 +1,7 @@
 # iOS Hacktivation Toolkit
 
 [![](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)  
-[![](https://img.shields.io/badge/Version-1.0.0-brightgreen)](https://github.com/exploit-development/iOS-Hacktivation-Toolkit/releases)
+[![](https://img.shields.io/badge/Version-1.0.0-brightgreen)](https://github.com/Apocrypha12/Hackit-ios-toolbox-/releases)
 
 ---
 
@@ -16,12 +16,13 @@ A powerful **iOS Activation Lock Bypass** suite for Linux/macOS. It supports fir
 sudo apt-get update && sudo apt-get install -y git make gcc pkg-config libimobiledevice-dev libirecovery-dev libusb-1.0-0-dev libplist-dev libssl-dev libcurl4-openssl-dev libssh2-1-dev
 
 # Clone the repository and run the setup script
-git clone https://github.com/exploit-development/iOS-Hacktivation-Toolkit.git
-cd iOS-Hacktivation-Toolkit
-chmod +x setup.sh
-./setup.sh
+git clone https://github.com/Apocrypha12/Hackit-ios-toolbox-.git
+cd Hackit-ios-toolbox-
+git submodule update --init --recursive
+chmod +x install.sh
+./install.sh
 ```
-The `setup.sh` script installs required packages, builds the core engine, and sets up the optional web UI.
+The `install.sh` script builds `build/tr4mpass` and installs the CLI, GUI, desktop entry, and man pages.
 
 ---
 
@@ -42,7 +43,7 @@ The menu provides the following options:
 ---
 
 ## 🌐 Optional Web UI
-A modern web UI built with Vite + React is available under the `ui/` directory. After running `npm install && npm run dev` you can control the toolkit from your browser.
+A Tkinter desktop GUI is available via `bin/hackit-gui` (or `python3 hackit-gui.py`).
 
 ---
 
@@ -70,7 +71,7 @@ flowchart TD
 
 ## 📚 Documentation
 - **[Contributing Guide](CONTRIBUTING.md)** – How to submit patches, run tests, and follow coding style.
-- **[API Docs](/docs)** – Generated via Doxygen (run `make docs`).
+- **[Command & Error Docs](/docs)** – See `docs/ACTIVATION_COMMAND_MATRIX.md` and `docs/ACTIVATION_ERRORS.md`.
 - **[Architecture Diagram](/docs/architecture.mmd)** – Mermaid source for the diagram above.
 
 ---

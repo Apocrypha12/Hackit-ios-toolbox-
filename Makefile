@@ -7,6 +7,7 @@ PKG_LIBS = libimobiledevice-1.0 libirecovery-1.0 libusb-1.0 \
            libplist-2.0 openssl libcurl libssh2
 
 CFLAGS  += $(foreach lib,$(PKG_LIBS),$(shell pkg-config --cflags $(lib) 2>/dev/null)) -I/usr/local/include -I/usr/include/libusb-1.0
+CFLAGS  += $(EXTRA_CFLAGS)
 LDFLAGS += $(foreach lib,$(PKG_LIBS),$(shell pkg-config --libs   $(lib) 2>/dev/null)) -L/usr/local/lib -limobiledevice-1.0 -lirecovery-1.0
 
 # ------------------------------------------------------------------ #

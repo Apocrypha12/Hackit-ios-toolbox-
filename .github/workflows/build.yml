@@ -11,7 +11,7 @@ jobs:
             libirecovery-dev libimobiledevice-dev libplist-dev libusb-1.0-0-dev \
             libcurl4-openssl-dev libssl-dev libssh2-1-dev uuid-dev libssl-dev
       - run: make payloads
-      - run: make CFLAGS="-std=c99 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -fsanitize=address,undefined"
+      - run: make EXTRA_CFLAGS="-O1 -Werror -fsanitize=address,undefined"
       - run: make test
       - name: check
         # TODO: drop continue-on-error once test-mocks call-log assertions are updated

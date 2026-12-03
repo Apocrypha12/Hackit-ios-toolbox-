@@ -9,8 +9,12 @@ if [ ! -f .cache/checkm8_arm64.bin ]; then
     elif [ -f ../tools/ipwndfu/bin/checkm8_arm64.bin ]; then
         cp ../tools/ipwndfu/bin/checkm8_arm64.bin .cache/checkm8_arm64.bin
     else
-        echo "Error: checkm8_arm64.bin not found (set TR4MPASS_CHECKM8_BIN or place in payload/.cache/)" >&2
-        exit 1
+        echo "fetching checkm8_arm64.bin..."
+        curl -fsSL -o .cache/checkm8_arm64.bin \
+            "https://raw.githubusercontent.com/axi0mX/ipwndfu/master/bin/checkm8_arm64.bin" || {
+            echo "Error: checkm8_arm64.bin download failed" >&2
+            exit 1
+        }
     fi
 fi
 
