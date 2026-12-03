@@ -1,2 +1,1 @@
-shellcheck -x
 disable=SC2034,SC1091,SC2164

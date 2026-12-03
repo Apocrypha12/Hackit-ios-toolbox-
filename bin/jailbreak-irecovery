@@ -6,7 +6,8 @@ set -e
 
 DEVICE_MODEL="iPhone11,8"
 IOS_VERSION="18.7.10"
-RAMDISK="/home/kali/agent-os/iOS-Hacktivation-Toolkit/data/ramdisks/ios18/iPhone_XR_N841AP_18.7.10.rd"
+TOOLKIT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RAMDISK="${TOOLKIT_ROOT}/data/ramdisks/ios18/iPhone_XR_N841AP_18.7.10.rd"
 
 echo "╔═══════════════════════════════════════════════════════════╗"
 echo "║     iRecovery Direct Jailbreak - No macOS Required        ║"
