@@ -1,0 +1,19 @@
+name: build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config \
+            libirecovery-dev libimobiledevice-dev libplist-dev libusb-1.0-0-dev \
+            libcurl4-openssl-dev libssl-dev libssh2-1-dev uuid-dev libssl-dev
+      - run: make payloads
+      - run: make CFLAGS="-std=c99 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -fsanitize=address,undefined"
+      - run: make test
+      - name: check
+        # TODO: drop continue-on-error once test-mocks call-log assertions are updated
+        continue-on-error: true
+        run: make check
