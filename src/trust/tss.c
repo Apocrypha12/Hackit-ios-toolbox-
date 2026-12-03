@@ -83,6 +83,13 @@ int tss_sign(const struct tss_request *req, struct tss_result *out,
         snprintf(out->message, sizeof(out->message), "no ApNonce: ticket would be unbound");
         return -1;
     }
+    for (const char **c = req->components; c && *c; c++) {
+        if (!strcmp(*c, "SEP") && !req->sepnonce_len) {
+            snprintf(out->message, sizeof(out->message),
+                     "SEP requested without SepNonce: A10+ will reject the ticket");
+            return -1;
+        }
+    }
 
     plist_t rq = build_request(req);
     char *body = NULL; uint32_t body_len = 0;

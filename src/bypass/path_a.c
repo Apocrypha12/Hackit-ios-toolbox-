@@ -22,6 +22,7 @@
 #include "util/exitcodes.h"
 #include "util/fs.h"
 #include "util/log.h"
+#include <openssl/rand.h>
 #include "util/logfile.h"
 
 #include <libirecovery.h>
@@ -159,12 +160,34 @@ static int do_boot(const struct pa_opts *o, const char *work)
     plist_t ident = manifest_identity(bm, g_st.cpid, g_st.bdid, g_st.product);
     if (!ident) { plist_free(bm); irecv_close(cli); dfu_host_restore(); return fail("no BuildIdentity", EX_PREFLIGHT); }
 
-    const char *comps[] = { "SEP", "iBSS", "iBEC", NULL };
+    uint8_t sepnonce[32];
+    size_t snlen = 0;
+    {
+        const struct irecv_device_info *info = irecv_get_device_info(cli);
+        if (info && info->sep_nonce && info->sep_nonce_size
+            && info->sep_nonce_size <= sizeof(sepnonce)) {
+            memcpy(sepnonce, info->sep_nonce, info->sep_nonce_size);
+            snlen = info->sep_nonce_size;
+        } else if (RAND_bytes(sepnonce, (int)sizeof(sepnonce)) == 1) {
+            snlen = sizeof(sepnonce);
+        } else {
+            log_warn("no SepNonce available; signing without SEP");
+        }
+    }
+
+    const char *comps[4];
+    size_t ci = 0;
+    if (snlen) comps[ci++] = "SEP";
+    comps[ci++] = "iBSS";
+    comps[ci++] = "iBEC";
+    comps[ci] = NULL;
+
     struct tss_request tr = {
         .cpid = g_st.cpid, .bdid = g_st.bdid, .ecid = ecid,
         .security_domain = 1, .product_type = g_st.product,
         .build = g_st.build,
         .apnonce = nonce, .apnonce_len = nlen,
+        .sepnonce = snlen ? sepnonce : NULL, .sepnonce_len = snlen,
         .manifest = ident, .components = comps,
     };
     struct tss_result tres;
