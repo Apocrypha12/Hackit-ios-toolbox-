@@ -124,6 +124,7 @@ TEST_SECT_MOCK = tests/test_ramdisk.c tests/test_ssh_jailbreak.c
 TEST_SECT     = $(TEST_SECT_CORE) $(TEST_SECT_MOCK)
 TEST_TARGET   = tests/run_tests
 TEST_CFLAGS   = $(CFLAGS) -Iinclude -Itests -DUNIT_TEST
+TEST_LIBS     = $(shell pkg-config --libs openssl 2>/dev/null || echo -lcrypto)
 
 test: $(TEST_TARGET)
 	@echo "=== Running hw-independent tests ==="
@@ -131,8 +132,8 @@ test: $(TEST_TARGET)
 
 # The hw-independent target replaces the mock-only sections with empty
 # stubs so run_tests still finds run_ramdisk_tests / run_ssh_jailbreak_tests.
-$(TEST_TARGET): $(TEST_SECT_CORE) $(TEST_UNITS) tests/mock_section_stubs.c
-	$(CC) $(TEST_CFLAGS) -o $@ $^
+$(TEST_TARGET): $(TEST_SECT_CORE) $(TEST_UNITS) tests/mock_section_stubs.c src/trust/trustcache.c tests/test_trustcache.c
+	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LIBS)
 
 # ------------------------------------------------------------------ #
 # Mock test target: full suite against mocked hardware libraries.     #
