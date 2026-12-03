@@ -42,6 +42,11 @@ void run_manifest_tests(void)
     ASSERT_NOTNULL(hit);
     plist_free(hit);
 
+    /* wildcard still honours product */
+    hit = manifest_identity(bm, 0x8015, 0, "iPhone10,6");
+    ASSERT_NOTNULL(hit);
+    plist_free(hit);
+
     /* wrong product still rejected */
     ASSERT_NULL(manifest_identity(bm, 0x8015, 0x0E, "iPhone10,3"));
 
