@@ -14,6 +14,4 @@ jobs:
       - run: make EXTRA_CFLAGS="-O1 -Werror -fsanitize=address,undefined"
       - run: make test
       - name: check
-        # TODO: drop continue-on-error once test-mocks call-log assertions are updated
-        continue-on-error: true
         run: make check

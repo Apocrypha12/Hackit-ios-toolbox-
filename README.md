@@ -20,7 +20,7 @@ git clone https://github.com/Apocrypha12/Hackit-ios-toolbox-.git
 cd Hackit-ios-toolbox-
 git submodule update --init --recursive
 chmod +x install.sh
-./install.sh
+sudo ./install.sh   # or PREFIX=$HOME/.local ./install.sh
 ```
 The `install.sh` script builds `build/tr4mpass` and installs the CLI, GUI, desktop entry, and man pages.
 
@@ -42,7 +42,7 @@ The menu provides the following options:
 
 ---
 
-## 🌐 Optional Web UI
+## 🌐 Desktop GUI
 A Tkinter desktop GUI is available via `bin/hackit-gui` (or `python3 hackit-gui.py`).
 
 ---
@@ -72,7 +72,6 @@ flowchart TD
 ## 📚 Documentation
 - **[Contributing Guide](CONTRIBUTING.md)** – How to submit patches, run tests, and follow coding style.
 - **[Command & Error Docs](/docs)** – See `docs/ACTIVATION_COMMAND_MATRIX.md` and `docs/ACTIVATION_ERRORS.md`.
-- **[Architecture Diagram](/docs/architecture.mmd)** – Mermaid source for the diagram above.
 
 ---
 

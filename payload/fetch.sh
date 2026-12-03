@@ -10,7 +10,7 @@ if [ ! -f .cache/checkm8_arm64.bin ]; then
         cp ../tools/ipwndfu/bin/checkm8_arm64.bin .cache/checkm8_arm64.bin
     else
         echo "fetching checkm8_arm64.bin..."
-        curl -fsSL -o .cache/checkm8_arm64.bin \
+        curl -fsSL --retry 3 -o .cache/checkm8_arm64.bin \
             "https://raw.githubusercontent.com/axi0mX/ipwndfu/master/bin/checkm8_arm64.bin" || {
             echo "Error: checkm8_arm64.bin download failed" >&2
             exit 1
