@@ -39,7 +39,7 @@ int config_load(void)
         *eq++ = 0;
         char *nl = strchr(eq, '\n');
         if (nl) *nl = 0;
-        snprintf(g_e[g_n].k, sizeof(g_e[g_n].k), "%s", line);
+        snprintf(g_e[g_n].k, sizeof(g_e[g_n].k), "%.*s", (int)(sizeof(g_e[g_n].k) - 1), line);
         snprintf(g_e[g_n].v, sizeof(g_e[g_n].v), "%s", eq);
         g_n++;
     }

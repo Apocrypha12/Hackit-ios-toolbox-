@@ -9,7 +9,7 @@
 
 int ipsw_mount_dmg(const char *dmg, const char *mnt)
 {
-    char cmd[1024];
+    char cmd[4096];
     snprintf(cmd, sizeof(cmd),
              "mount -o loop,ro '%s' '%s' 2>/dev/null || "
              "hdiutil attach -readonly -mountpoint '%s' '%s' >/dev/null 2>&1",
@@ -20,7 +20,7 @@ int ipsw_mount_dmg(const char *dmg, const char *mnt)
 
 int ipsw_umount(const char *mnt)
 {
-    char cmd[512];
+    char cmd[2048];
     snprintf(cmd, sizeof(cmd),
              "umount '%s' 2>/dev/null || hdiutil detach '%s' >/dev/null 2>&1", mnt, mnt);
     return system(cmd) == 0 ? 0 : -1;

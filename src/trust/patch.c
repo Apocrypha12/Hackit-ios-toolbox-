@@ -65,7 +65,7 @@ static char *str_item(plist_t d, const char *k)
 int patch_load(const char *build, struct patch_set *out)
 {
     memset(out, 0, sizeof(*out));
-    char path[512];
+    char path[256];
     snprintf(path, sizeof(path), "%s/%s.plist", patch_dir(), build);
     snprintf(out->source, sizeof(out->source), "%s", path);
 

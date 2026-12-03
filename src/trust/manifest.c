@@ -68,7 +68,7 @@ int manifest_extract_component(const char *ipsw_dir, plist_t id,
     snprintf(src, sizeof(src), "%s/%s", ipsw_dir, rel);
     free(rel);
 
-    char cmd[2048];
+    char cmd[4096];
     snprintf(cmd, sizeof(cmd), "img4 -i '%s' -o '%s' 2>/dev/null || cp '%s' '%s'",
              src, out_path, src, out_path);
     int rc = system(cmd);
