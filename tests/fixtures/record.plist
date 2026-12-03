@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>AccountToken</key><data>dG9rZW4=</data>
+<key>AccountTokenSignature</key><data>c2ln</data>
+<key>DeviceCertificate</key><data>Y2VydA==</data>
+<key>DeviceCertificateSignature</key><data>c2ln</data>
+<key>UniqueDeviceCertificate</key><data>Y2VydA==</data>
+<key>FairPlayKeyData</key><data>ZnA=</data>
+<key>RKCData</key><data>cmtj</data>
+<key>SepNonce</key><data>bm9uY2U=</data>
+</dict></plist>
