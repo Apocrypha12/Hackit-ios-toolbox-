@@ -8,7 +8,7 @@ url_for() {
     curl -fsS "https://api.ipsw.me/v4/device/${PRODUCT}?type=ipsw" \
       | python3 -c 'import json,sys
 d=json.load(sys.stdin); b=sys.argv[1]
-print(next((f["url"] for f in d["firmwares"] if f["build"]==b or f["version"]==b), ""))' "$1"
+print(next((f["url"] for f in d["firmwares"] if f.get("buildid")==b or f.get("version")==b), ""))' "$1"
 }
 
 fetch() {

@@ -16,7 +16,7 @@ COND_TYPES = {"cjmp", "cbz", "cbnz", "tbz", "tbnz"}
 
 
 def r2(binary: Path, cmd: str) -> str:
-    p = subprocess.run(["r2", "-A", "-q", "-e", "scr.color=0", "-c", cmd, str(binary)],
+    p = subprocess.run(["r2", "-A", "-q", "-e", "scr.color=0", "-e", "anal.timeout=180", "-c", cmd, str(binary)],
                        capture_output=True, text=True)
     if p.returncode != 0:
         sys.exit(f"r2 failed: {p.stderr.strip()}")
