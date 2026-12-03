@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""
+hackit-logs -- Parse iOS system logs for forensic timeline enrichment.
+
+Data sources handled:
+  * KnowledgeC.db    (com.apple.knowledgeGraph) — app usage, device state,
+                     notifications, motion, orientation, brightness, ...
+                     THE forensic goldmine on iOS.
+  * PowerLog / CurrentPowerlog.PLSQL — battery, charging, WiFi/BT/Radio state
+  * Crash logs        (Library/Logs/CrashReporter/) — app crashes, panics
+  * Unified logs      (if extracted)
+
+Usage:
+  hackit-logs <backup_dir> [--out DIR]
+
+Produces (per source):
+  logs/<name>/knowledge_app_usage.csv       -- when each app was in-focus
+  logs/<name>/knowledge_notifications.csv   -- notifications received
+  logs/<name>/knowledge_device_lock.csv     -- lock/unlock events
+  logs/<name>/knowledge_orientation.csv     -- device orientation changes
+  logs/<name>/powerlog_battery.csv          -- battery level over time
+  logs/<name>/powerlog_charging.csv         -- charging events
+  logs/<name>/crashes.csv                   -- app crashes summary
+  logs/<name>/timeline.html                 -- merged HTML view
+"""
+import argparse, csv, datetime, sqlite3, sys, plistlib
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+LOGS_ROOT    = TOOLKIT_ROOT / "logs_parsed"
+
+IOS_EPOCH = datetime.datetime(2001, 1, 1, tzinfo=datetime.timezone.utc)
+def ios_ts(v):
+    if v is None or v == 0: return ""
+    try:
+        v = float(v)
+        return (IOS_EPOCH + datetime.timedelta(seconds=v)).isoformat(timespec="seconds")
+    except Exception: return str(v)
+
+def query(dbpath: Path, sql: str):
+    try:
+        c = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
+        rows = c.execute(sql).fetchall()
+        c.close(); return rows
+    except Exception as e:
+        print(f"    [warn] {dbpath.name}: {e}"); return []
+
+def write_csv(out, name, hdr, rows):
+    if not rows: return
+    p = out / name
+    with p.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f); w.writerow(hdr); w.writerows(rows)
+    print(f"    [+] {name} — {len(rows)} rows")
+
+def find_in_manifest(backup: Path, domain_like, path_like):
+    m = backup / "Manifest.db"
+    if not m.exists(): return None
+    c = sqlite3.connect(str(m))
+    r = c.execute("SELECT fileID FROM Files WHERE domain LIKE ? AND relativePath LIKE ?",
+                  (domain_like, path_like)).fetchone()
+    c.close()
+    if not r: return None
+    p = backup / r[0][:2] / r[0]
+    return p if p.exists() else None
+
+def parse_knowledge(backup: Path, out: Path):
+    # KnowledgeC lives in a group container
+    p = find_in_manifest(backup,
+        "AppDomainGroup-group.com.apple.knowledge",
+        "Library/CoreDuet/Knowledge/knowledgeC.db")
+    if not p:
+        p = find_in_manifest(backup, "%knowledge%", "%knowledgeC.db")
+    if not p:
+        print("  [!] KnowledgeC.db not in backup (often requires jailbroken fs dump)"); return
+    print(f"  [+] Parsing knowledgeC.db")
+
+    # App in-focus events
+    rows = query(p, """
+        SELECT ZOBJECT.ZVALUESTRING AS app_bundle,
+               ZOBJECT.ZSTARTDATE, ZOBJECT.ZENDDATE,
+               (ZOBJECT.ZENDDATE - ZOBJECT.ZSTARTDATE) AS duration
+        FROM ZOBJECT
+        WHERE ZSTREAMNAME = '/app/inFocus'
+        ORDER BY ZSTARTDATE""")
+    write_csv(out, "knowledge_app_usage.csv",
+              ["app_bundle","start","end","duration_sec"],
+              [[a, ios_ts(b), ios_ts(c), d] for a,b,c,d in rows])
+
+    # Notifications
+    rows = query(p, """
+        SELECT ZOBJECT.ZVALUESTRING, ZOBJECT.ZSTARTDATE
+        FROM ZOBJECT WHERE ZSTREAMNAME = '/notification/publication'
+        ORDER BY ZSTARTDATE""")
+    write_csv(out, "knowledge_notifications.csv",
+              ["source_bundle","received"],
+              [[a, ios_ts(b)] for a,b in rows])
+
+    # Lock/unlock
+    rows = query(p, """
+        SELECT ZOBJECT.ZSTARTDATE, ZOBJECT.ZVALUEINTEGER
+        FROM ZOBJECT WHERE ZSTREAMNAME = '/device/isLocked'
+        ORDER BY ZSTARTDATE""")
+    write_csv(out, "knowledge_device_lock.csv",
+              ["time","locked"],
+              [[ios_ts(a), "yes" if b else "no"] for a,b in rows])
+
+    # Orientation
+    rows = query(p, """
+        SELECT ZOBJECT.ZSTARTDATE, ZOBJECT.ZVALUEINTEGER
+        FROM ZOBJECT WHERE ZSTREAMNAME = '/device/orientation'
+        ORDER BY ZSTARTDATE""")
+    orient = {1:"portrait",2:"portrait_upsidedown",3:"landscape_left",
+              4:"landscape_right",5:"face_up",6:"face_down"}
+    write_csv(out, "knowledge_orientation.csv",
+              ["time","orientation"],
+              [[ios_ts(a), orient.get(b,str(b))] for a,b in rows])
+
+    # Battery percentage snapshots
+    rows = query(p, """
+        SELECT ZOBJECT.ZSTARTDATE, ZOBJECT.ZVALUEDOUBLE
+        FROM ZOBJECT WHERE ZSTREAMNAME = '/device/batteryPercentage'
+        ORDER BY ZSTARTDATE""")
+    write_csv(out, "knowledge_battery.csv",
+              ["time","percent"],
+              [[ios_ts(a), b] for a,b in rows])
+
+    # Airplane mode
+    rows = query(p, """
+        SELECT ZOBJECT.ZSTARTDATE, ZOBJECT.ZVALUEINTEGER
+        FROM ZOBJECT WHERE ZSTREAMNAME = '/settings/airplaneMode'
+        ORDER BY ZSTARTDATE""")
+    write_csv(out, "knowledge_airplane_mode.csv",
+              ["time","enabled"],
+              [[ios_ts(a), "yes" if b else "no"] for a,b in rows])
+
+def parse_powerlog(backup: Path, out: Path):
+    p = find_in_manifest(backup, "RootDomain",
+        "Library/BatteryLife/CurrentPowerlog.PLSQL")
+    if not p:
+        p = find_in_manifest(backup, "RootDomain", "%Powerlog%.PLSQL")
+    if not p:
+        print("  [!] PowerLog not in backup"); return
+    print(f"  [+] Parsing PowerLog")
+
+    rows = query(p, """
+        SELECT timestamp, level, external_connected, charging
+        FROM PLBatteryAgent_EventBackward_Battery
+        ORDER BY timestamp""")
+    write_csv(out, "powerlog_battery.csv",
+              ["time","level_pct","external_connected","charging"],
+              [[ios_ts(a), b, c, d] for a,b,c,d in rows])
+
+    rows = query(p, """
+        SELECT timestamp, WiFiState, BluetoothState
+        FROM PLBBAgent_EventBackward_RadioActivity
+        ORDER BY timestamp""")
+    write_csv(out, "powerlog_radios.csv",
+              ["time","wifi","bluetooth"],
+              [[ios_ts(a), b, c] for a,b,c in rows])
+
+def parse_crashes(backup: Path, out: Path):
+    m = backup / "Manifest.db"
+    if not m.exists(): return
+    c = sqlite3.connect(str(m))
+    rows = c.execute("""SELECT fileID, relativePath FROM Files
+        WHERE relativePath LIKE 'Library/Logs/CrashReporter/%.ips'
+           OR relativePath LIKE 'Library/Logs/CrashReporter/%.crash'""").fetchall()
+    c.close()
+    if not rows: return
+    print(f"  [+] Parsing {len(rows)} crash logs")
+    crashes_dir = out / "crashes"; crashes_dir.mkdir(exist_ok=True)
+    summary = []
+    for fid, rp in rows:
+        src = backup / fid[:2] / fid
+        if not src.exists(): continue
+        try:
+            data = src.read_bytes()[:8000].decode("utf-8","ignore")
+        except Exception: continue
+        # First line is often JSON metadata (ips format)
+        first = data.split("\n",1)[0]
+        try:
+            import json as _json
+            meta = _json.loads(first)
+            summary.append([meta.get("timestamp",""), meta.get("bundleID",""),
+                            meta.get("name",""), meta.get("app_version",""),
+                            rp])
+        except Exception:
+            summary.append(["", "", Path(rp).name, "", rp])
+        # Copy the full crash for later analysis
+        (crashes_dir / Path(rp).name).write_bytes(src.read_bytes())
+    write_csv(out, "crashes.csv",
+              ["timestamp","bundle","process","version","backup_path"], summary)
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-logs")
+    ap.add_argument("backup_dir")
+    ap.add_argument("--out")
+    args = ap.parse_args()
+    backup = Path(args.backup_dir).resolve()
+    if not backup.is_dir():
+        print(f"[-] Not a dir: {backup}"); sys.exit(1)
+    out = Path(args.out) if args.out else LOGS_ROOT / backup.name
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"[*] Backup:  {backup}")
+    print(f"[*] Output:  {out}")
+    print("[*] KnowledgeC...");  parse_knowledge(backup, out)
+    print("[*] PowerLog...");    parse_powerlog(backup, out)
+    print("[*] Crash logs...");  parse_crashes(backup, out)
+    print(f"\n[+] Done. Merge into timeline: hackit-timeline {out}")
+
+if __name__ == "__main__":
+    main()

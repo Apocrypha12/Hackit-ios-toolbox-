@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""
+hackit-report -- Generate a forensic-grade report with hashes for
+chain-of-custody integrity.
+
+Takes a forensics/<UDID>/ folder (produced by hackit-forensics), plus
+optionally the source backup and the raw device profile, and produces:
+
+  * forensic_report.html   -- Full HTML report with case metadata, examiner
+                              info, evidence integrity table (SHA-256 of
+                              every artifact + every source file), and
+                              summary of extracted artifacts.
+  * forensic_report.pdf    -- Same content, PDF (requires wkhtmltopdf).
+  * evidence_manifest.json -- Machine-readable JSON of all hashes.
+  * SHA256SUMS             -- BSD-style sha256sum manifest, verifiable with
+                              `sha256sum -c SHA256SUMS`.
+
+The report is designed for evidentiary use: every file has a hash captured
+at report time, examiner and case metadata are recorded, and the report
+itself is hashed so tampering is detectable.
+
+Usage:
+  hackit-report <forensics_dir> [--backup DIR] [--examiner NAME]
+                                [--case-id ID] [--case-desc "TEXT"]
+                                [--out DIR]
+"""
+
+from __future__ import annotations
+import argparse, csv, datetime, hashlib, html, json, os, platform, subprocess, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def sha256_file(p: Path, chunk=1<<20):
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b: break
+            h.update(b)
+    return h.hexdigest()
+
+def gather_hashes(root: Path, label: str):
+    entries = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file(): continue
+        try:
+            entries.append({
+                "label": label,
+                "path": str(p.relative_to(root)),
+                "abs": str(p),
+                "size": p.stat().st_size,
+                "mtime": datetime.datetime.fromtimestamp(p.stat().st_mtime)
+                             .isoformat(timespec="seconds"),
+                "sha256": sha256_file(p),
+            })
+        except Exception as e:
+            entries.append({"label": label, "path": str(p),
+                            "error": str(e)})
+    return entries
+
+def csv_row_count(p: Path):
+    try:
+        with p.open(encoding="utf-8", errors="ignore") as f:
+            return sum(1 for _ in f) - 1
+    except Exception:
+        return None
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("forensics_dir",
+                    help="Directory of hackit-forensics output")
+    ap.add_argument("--backup", help="Optional: original backup dir to also hash")
+    ap.add_argument("--examiner", default="", help="Examiner name")
+    ap.add_argument("--case-id",  default="", help="Case identifier")
+    ap.add_argument("--case-desc",default="", help="Case description")
+    ap.add_argument("--out", default=None,
+                    help="Output prefix (default: <forensics_dir>/forensic_report)")
+    args = ap.parse_args()
+
+    src = Path(args.forensics_dir)
+    if not src.is_dir():
+        print(f"[-] Not a dir: {src}", file=sys.stderr); sys.exit(1)
+    out_prefix = Path(args.out) if args.out else src / "forensic_report"
+
+    print(f"[*] Hashing artifacts in {src}...")
+    art_hashes = gather_hashes(src, "artifact")
+
+    src_hashes = []
+    if args.backup:
+        b = Path(args.backup)
+        if b.is_dir():
+            print(f"[*] Hashing source backup in {b} (this may take a while)...")
+            src_hashes = gather_hashes(b, "source")
+        else:
+            print(f"[!] --backup not a dir: {b}", file=sys.stderr)
+
+    all_hashes = src_hashes + art_hashes
+
+    # Case metadata
+    meta = {
+        "case_id":      args.case_id  or "(none)",
+        "case_desc":    args.case_desc or "(none)",
+        "examiner":     args.examiner or os.environ.get("USER", "unknown"),
+        "report_time":  datetime.datetime.now().isoformat(timespec="seconds"),
+        "hostname":     platform.node(),
+        "os":           platform.platform(),
+        "toolkit_path": str(TOOLKIT_ROOT),
+        "tool_version": "hackit-report v1.0",
+    }
+
+    # Try to enrich with the device profile if we can find one
+    device_info = None
+    di = src / "device_info.json"
+    if di.exists():
+        try: device_info = json.loads(di.read_text())
+        except Exception: pass
+
+    # Artifact summary (row counts of CSVs)
+    artifacts_summary = []
+    for p in sorted(src.glob("*.csv")):
+        artifacts_summary.append({
+            "file": p.name,
+            "rows": csv_row_count(p),
+            "size": p.stat().st_size,
+        })
+    for p in sorted(src.glob("*.html")):
+        artifacts_summary.append({"file": p.name, "rows": None,
+                                  "size": p.stat().st_size})
+    for p in sorted(src.glob("*.txt")):
+        artifacts_summary.append({"file": p.name, "rows": None,
+                                  "size": p.stat().st_size})
+    for p in sorted(src.glob("*.json")):
+        artifacts_summary.append({"file": p.name, "rows": None,
+                                  "size": p.stat().st_size})
+
+    # 1. Machine-readable manifest JSON
+    manifest = {
+        "metadata": meta,
+        "device":   device_info,
+        "artifacts_summary": artifacts_summary,
+        "evidence_files":    all_hashes,
+    }
+    manifest_path = out_prefix.with_suffix(".manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    print(f"[+] Wrote {manifest_path}")
+
+    # 2. BSD-style SHA256SUMS
+    sums_path = (out_prefix.parent / "SHA256SUMS")
+    with sums_path.open("w") as f:
+        for e in all_hashes:
+            if "sha256" in e:
+                f.write(f"{e['sha256']}  {e['abs']}\n")
+    print(f"[+] Wrote {sums_path}   (verify with: sha256sum -c SHA256SUMS)")
+
+    # 3. HTML report
+    def h_table(hs):
+        rows = "".join(
+            f"<tr><td>{html.escape(e.get('label',''))}</td>"
+            f"<td>{html.escape(e.get('path',''))}</td>"
+            f"<td>{e.get('size','')}</td>"
+            f"<td>{html.escape(e.get('mtime',''))}</td>"
+            f"<td class='hash'>{html.escape(e.get('sha256','') or e.get('error',''))}</td></tr>"
+            for e in hs)
+        return f"""<table>
+<tr><th>Label</th><th>Path</th><th>Size</th><th>Modified</th><th>SHA-256</th></tr>
+{rows}</table>"""
+
+    def summary_table():
+        rows = "".join(
+            f"<tr><td><a href='{html.escape(a['file'])}'>{html.escape(a['file'])}</a></td>"
+            f"<td>{a['rows'] if a['rows'] is not None else '-'}</td>"
+            f"<td>{a['size']}</td></tr>"
+            for a in artifacts_summary)
+        return f"""<table>
+<tr><th>Artifact</th><th>Rows</th><th>Bytes</th></tr>{rows}</table>"""
+
+    device_html = ""
+    if device_info:
+        info = device_info.get("Info", {}) or device_info.get("Manifest", {}) or {}
+        device_html = f"""<h2>Device metadata</h2>
+<table>
+<tr><th>Device Name</th><td>{html.escape(str(info.get('Device Name','?')))}</td></tr>
+<tr><th>Model</th><td>{html.escape(str(info.get('Product Type','?')))}</td></tr>
+<tr><th>iOS Version</th><td>{html.escape(str(info.get('Product Version','?')))}</td></tr>
+<tr><th>Build</th><td>{html.escape(str(info.get('Build Version','?')))}</td></tr>
+<tr><th>Serial Number</th><td>{html.escape(str(info.get('Serial Number','?')))}</td></tr>
+<tr><th>UDID</th><td>{html.escape(str(info.get('Target Identifier','?')))}</td></tr>
+</table>"""
+
+    report = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Forensic Report — {html.escape(meta['case_id'])}</title>
+<style>
+body{{font-family:-apple-system,sans-serif;max-width:1100px;margin:20px auto;
+     color:#222;padding:0 20px;line-height:1.5;}}
+h1{{border-bottom:3px solid #444;padding-bottom:6px;}}
+h2{{border-bottom:1px solid #999;margin-top:30px;color:#333;}}
+table{{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px;}}
+td,th{{border:1px solid #ccc;padding:5px 8px;text-align:left;vertical-align:top;}}
+th{{background:#eee;}}
+.hash{{font-family:monospace;font-size:11px;word-break:break-all;}}
+.meta{{background:#f5f5f5;padding:10px;border-left:4px solid #4a90e2;}}
+.warn{{background:#fff3cd;padding:8px;border-left:4px solid #f5a623;
+       font-size:12px;margin:10px 0;}}
+footer{{margin-top:40px;padding:10px;border-top:1px solid #ccc;
+        font-size:11px;color:#666;text-align:center;}}
+</style></head><body>
+<h1>Forensic Extraction Report</h1>
+<div class="meta">
+<b>Case ID:</b>       {html.escape(meta['case_id'])}<br>
+<b>Description:</b>   {html.escape(meta['case_desc'])}<br>
+<b>Examiner:</b>      {html.escape(meta['examiner'])}<br>
+<b>Report time:</b>   {html.escape(meta['report_time'])}<br>
+<b>Host:</b>          {html.escape(meta['hostname'])} ({html.escape(meta['os'])})<br>
+<b>Tool:</b>          {html.escape(meta['tool_version'])}
+</div>
+
+{device_html}
+
+<h2>Extracted artifacts</h2>
+{summary_table()}
+
+<h2>Evidence integrity ({len(all_hashes)} files)</h2>
+<div class="warn">Every file listed below has been hashed with SHA-256 at
+report generation time. To verify no artifact has been altered since, run:
+<code>sha256sum -c SHA256SUMS</code></div>
+{h_table(all_hashes)}
+
+<footer>Generated by hackit-report — {html.escape(meta['report_time'])}
+</footer></body></html>"""
+
+    html_path = out_prefix.with_suffix(".html")
+    html_path.write_text(report)
+    print(f"[+] Wrote {html_path}")
+
+    # 4. PDF via wkhtmltopdf if installed
+    if shutil_which("wkhtmltopdf"):
+        pdf_path = out_prefix.with_suffix(".pdf")
+        r = subprocess.run(
+            ["wkhtmltopdf", "--enable-local-file-access",
+             "--print-media-type",
+             str(html_path), str(pdf_path)],
+            capture_output=True, text=True)
+        if r.returncode == 0 and pdf_path.exists():
+            print(f"[+] Wrote {pdf_path}")
+        else:
+            print(f"[!] wkhtmltopdf failed: {r.stderr[:200]}")
+    else:
+        print("[i] Install wkhtmltopdf for PDF output: sudo apt install wkhtmltopdf")
+
+    # 5. Hash the report itself so it's tamper-evident
+    self_hash = sha256_file(html_path)
+    (out_prefix.parent / "REPORT_SHA256.txt").write_text(
+        f"{self_hash}  {html_path.name}\n")
+    print(f"[+] Report SHA-256: {self_hash}")
+
+def shutil_which(cmd):
+    import shutil; return shutil.which(cmd)
+
+if __name__ == "__main__":
+    main()

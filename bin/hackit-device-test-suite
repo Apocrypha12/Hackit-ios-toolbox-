@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""
+Device Testing Suite
+Comprehensive validation of iOS devices for jailbreak compatibility
+Tests A9-A18 device classes across all iOS versions
+"""
+
+import os
+import sys
+import json
+import subprocess
+import time
+import argparse
+from pathlib import Path
+from typing import Optional, Dict, List
+from dataclasses import dataclass, asdict
+from enum import Enum
+import threading
+
+class DeviceChip(Enum):
+    """iOS device chip generations"""
+    A5 = "A5"
+    A6 = "A6"
+    A7 = "A7"
+    A8 = "A8"
+    A9 = "A9"
+    A10 = "A10"
+    A10X = "A10X"
+    A11 = "A11"
+    A12 = "A12"
+    A13 = "A13"
+    A14 = "A14"
+    A15 = "A15"
+    A16 = "A16"
+    A17 = "A17"
+    A18 = "A18"
+
+class JailbreakMethod(Enum):
+    """Compatible jailbreak methods per chip"""
+    CHECKRA1N = "checkra1n"
+    DOPAMINE = "dopamine"
+    RERRA1N = "rerra1n"
+    PALERA1N = "palera1n"
+    CUSTOM = "custom"
+
+@dataclass
+class TestResult:
+    """Single test result"""
+    test_name: str
+    passed: bool
+    duration_ms: float
+    error: Optional[str] = None
+    output: Optional[str] = None
+
+@dataclass
+class DeviceTestReport:
+    """Complete device test report"""
+    device_id: str
+    device_name: str
+    chip: str
+    ios_version: str
+    test_timestamp: str
+    total_tests: int
+    passed_tests: int
+    failed_tests: int
+    pass_rate: float
+    estimated_jailbreak_time_min: int
+    compatible_methods: List[str]
+    tests: List[Dict]
+    recommendations: List[str]
+
+class DeviceTestSuite:
+    """Comprehensive device testing"""
+
+    # Device chip compatibility matrix
+    CHIP_JAILBREAKS = {
+        "A9": [JailbreakMethod.CHECKRA1N, JailbreakMethod.PALERA1N],
+        "A10": [JailbreakMethod.CHECKRA1N, JailbreakMethod.PALERA1N],
+        "A10X": [JailbreakMethod.CHECKRA1N, JailbreakMethod.PALERA1N],
+        "A11": [JailbreakMethod.CHECKRA1N, JailbreakMethod.PALERA1N],
+        "A12": [JailbreakMethod.DOPAMINE, JailbreakMethod.RERRA1N],
+        "A13": [JailbreakMethod.DOPAMINE, JailbreakMethod.RERRA1N],
+        "A14": [JailbreakMethod.DOPAMINE, JailbreakMethod.RERRA1N],
+        "A15": [JailbreakMethod.DOPAMINE, JailbreakMethod.RERRA1N],
+        "A16": [JailbreakMethod.RERRA1N, JailbreakMethod.CUSTOM],
+        "A17": [JailbreakMethod.RERRA1N, JailbreakMethod.CUSTOM],
+        "A18": [JailbreakMethod.RERRA1N, JailbreakMethod.CUSTOM],
+    }
+
+    def __init__(self, device: str = "root@localhost", report_dir: Optional[str] = None):
+        self.device = device
+        self.report_dir = Path(report_dir or f"{os.path.expanduser('~')}/.hackit/test-reports")
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        self.results = []
+        self.device_info = {}
+
+    def log(self, msg: str, level: str = "INFO"):
+        """Log message"""
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{timestamp}] [{level}] {msg}")
+
+    # ========================================================================
+    # Device Information Tests
+    # ========================================================================
+
+    def test_device_connectivity(self) -> TestResult:
+        """Test basic SSH connectivity"""
+        self.log("Testing device connectivity...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, "echo connected"],
+                capture_output=True,
+                timeout=5
+            )
+
+            duration = (time.time() - start) * 1000
+            success = result.returncode == 0
+
+            return TestResult(
+                test_name="Device Connectivity",
+                passed=success,
+                duration_ms=duration,
+                error=None if success else "SSH failed"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Device Connectivity",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_get_device_model(self) -> TestResult:
+        """Get device model"""
+        self.log("Getting device model...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device,
+                 "defaults read /var/mobile/Library/Lockdown/lockdownd ProductType"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+
+            if result.returncode == 0:
+                device_model = result.stdout.strip()
+                self.device_info["model"] = device_model
+                return TestResult(
+                    test_name="Device Model Detection",
+                    passed=True,
+                    duration_ms=duration,
+                    output=device_model
+                )
+            else:
+                return TestResult(
+                    test_name="Device Model Detection",
+                    passed=False,
+                    duration_ms=duration,
+                    error="Could not detect model"
+                )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Device Model Detection",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_get_ios_version(self) -> TestResult:
+        """Get iOS version"""
+        self.log("Getting iOS version...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device,
+                 "cat /System/Library/CoreServices/SystemVersion.plist | grep -A1 ProductVersion | grep -oP '[\\d.]+' | head -1"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+
+            if result.returncode == 0:
+                ios_version = result.stdout.strip()
+                self.device_info["ios"] = ios_version
+                return TestResult(
+                    test_name="iOS Version Detection",
+                    passed=True,
+                    duration_ms=duration,
+                    output=ios_version
+                )
+            else:
+                return TestResult(
+                    test_name="iOS Version Detection",
+                    passed=False,
+                    duration_ms=duration,
+                    error="Could not detect iOS version"
+                )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="iOS Version Detection",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_get_device_chip(self) -> TestResult:
+        """Detect device chip"""
+        self.log("Detecting device chip...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, "sysctl -n hw.machine"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+
+            if result.returncode == 0:
+                machine = result.stdout.strip()
+
+                # Map device model to chip
+                chip = self._map_device_to_chip(self.device_info.get("model", machine))
+                self.device_info["chip"] = chip
+
+                return TestResult(
+                    test_name="Device Chip Detection",
+                    passed=True,
+                    duration_ms=duration,
+                    output=f"{machine} -> {chip}"
+                )
+            else:
+                return TestResult(
+                    test_name="Device Chip Detection",
+                    passed=False,
+                    duration_ms=duration,
+                    error="Could not detect chip"
+                )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Device Chip Detection",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def _map_device_to_chip(self, device_model: str) -> str:
+        """Map device model to chip"""
+        chip_map = {
+            "iPhone9": "A10", "iPhone10": "A11",
+            "iPhone11": "A13", "iPhone12": "A14",
+            "iPhone13": "A15", "iPhone14": "A15",
+            "iPhone15": "A16", "iPhone16": "A18",
+            "iPad5": "A9", "iPad6": "A10X",
+            "iPad7": "A12", "iPad9": "A13",
+        }
+
+        for model, chip in chip_map.items():
+            if model in device_model:
+                return chip
+
+        return "unknown"
+
+    # ========================================================================
+    # System Capability Tests
+    # ========================================================================
+
+    def test_root_access(self) -> TestResult:
+        """Verify root access (uid=0)"""
+        self.log("Verifying root access...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, "id"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+            success = result.returncode == 0 and "uid=0" in result.stdout
+
+            return TestResult(
+                test_name="Root Access Verification",
+                passed=success,
+                duration_ms=duration,
+                output=result.stdout.strip() if success else None,
+                error=None if success else "Not running as root"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Root Access Verification",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_filesystem_access(self) -> TestResult:
+        """Test filesystem access"""
+        self.log("Testing filesystem access...")
+        start = time.time()
+
+        try:
+            # Test write to /private/var
+            result = subprocess.run(
+                ["ssh", self.device, "touch /private/var/.hackit-test && rm /private/var/.hackit-test && echo ok"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+            success = result.returncode == 0 and "ok" in result.stdout
+
+            return TestResult(
+                test_name="Filesystem Write Access",
+                passed=success,
+                duration_ms=duration,
+                error=None if success else "Cannot write to /private/var"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Filesystem Write Access",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_jailbreak_status(self) -> TestResult:
+        """Check if device is already jailbroken"""
+        self.log("Checking jailbreak status...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, "[ -d /var/jb ] && echo jailbroken || echo unjailbroken"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+
+            if result.returncode == 0:
+                status = "jailbroken" in result.stdout
+                self.device_info["jailbroken"] = status
+
+                return TestResult(
+                    test_name="Jailbreak Status Check",
+                    passed=True,
+                    duration_ms=duration,
+                    output="Jailbroken" if status else "Not jailbroken"
+                )
+            else:
+                return TestResult(
+                    test_name="Jailbreak Status Check",
+                    passed=False,
+                    duration_ms=duration,
+                    error="Could not determine jailbreak status"
+                )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Jailbreak Status Check",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    # ========================================================================
+    # Compatibility Tests
+    # ========================================================================
+
+    def test_jailbreak_compatibility(self) -> TestResult:
+        """Check jailbreak method compatibility"""
+        self.log("Testing jailbreak compatibility...")
+        start = time.time()
+
+        chip = self.device_info.get("chip", "unknown")
+        ios = self.device_info.get("ios", "unknown")
+
+        compatible_methods = []
+
+        if chip in self.CHIP_JAILBREAKS:
+            compatible_methods = [m.value for m in self.CHIP_JAILBREAKS[chip]]
+
+        duration = (time.time() - start) * 1000
+        success = len(compatible_methods) > 0
+
+        return TestResult(
+            test_name="Jailbreak Compatibility",
+            passed=success,
+            duration_ms=duration,
+            output=f"{chip} ({ios}): {', '.join(compatible_methods)}",
+            error=None if success else f"No compatible jailbreak for {chip}"
+        )
+
+    def test_storage_space(self) -> TestResult:
+        """Check available storage"""
+        self.log("Checking storage space...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, "df /var | tail -1 | awk '{print $4}'"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+
+            if result.returncode == 0:
+                available_kb = int(result.stdout.strip())
+                available_mb = available_kb / 1024
+
+                # Need at least 500MB free
+                success = available_mb > 500
+
+                return TestResult(
+                    test_name="Storage Space Check",
+                    passed=success,
+                    duration_ms=duration,
+                    output=f"{available_mb:.0f}MB available",
+                    error=None if success else f"Only {available_mb:.0f}MB available (need 500MB)"
+                )
+            else:
+                return TestResult(
+                    test_name="Storage Space Check",
+                    passed=False,
+                    duration_ms=duration,
+                    error="Could not check storage"
+                )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Storage Space Check",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_battery_level(self) -> TestResult:
+        """Check battery level"""
+        self.log("Checking battery level...")
+        start = time.time()
+
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, "defaults read /var/mobile/Library/Lockdown/lockdownd BatteryCurrentCapacity"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            duration = (time.time() - start) * 1000
+
+            if result.returncode == 0:
+                battery = int(result.stdout.strip())
+
+                # Need at least 30% battery
+                success = battery >= 30
+
+                return TestResult(
+                    test_name="Battery Level Check",
+                    passed=success,
+                    duration_ms=duration,
+                    output=f"Battery: {battery}%",
+                    error=None if success else f"Battery too low ({battery}%, need 30%)"
+                )
+            else:
+                return TestResult(
+                    test_name="Battery Level Check",
+                    passed=False,
+                    duration_ms=duration,
+                    error="Could not check battery"
+                )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return TestResult(
+                test_name="Battery Level Check",
+                passed=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    # ========================================================================
+    # Run all tests
+    # ========================================================================
+
+    def run_all_tests(self) -> DeviceTestReport:
+        """Run comprehensive device test suite"""
+        self.log(f"Starting device test suite for {self.device}")
+        self.log("="*60)
+
+        start_time = time.time()
+
+        # Device info tests
+        self.results.append(self.test_device_connectivity())
+        self.results.append(self.test_get_device_model())
+        self.results.append(self.test_get_ios_version())
+        self.results.append(self.test_get_device_chip())
+
+        # System capability tests
+        self.results.append(self.test_root_access())
+        self.results.append(self.test_filesystem_access())
+        self.results.append(self.test_jailbreak_status())
+
+        # Compatibility tests
+        self.results.append(self.test_jailbreak_compatibility())
+        self.results.append(self.test_storage_space())
+        self.results.append(self.test_battery_level())
+
+        # Calculate summary
+        passed = sum(1 for r in self.results if r.passed)
+        total = len(self.results)
+        pass_rate = (passed / total * 100) if total > 0 else 0
+
+        # Estimate jailbreak time
+        chip = self.device_info.get("chip", "unknown")
+        jailbreak_time = 3 if chip in ["A9", "A10", "A10X", "A11"] else 8
+
+        # Get compatible methods
+        compatible_methods = []
+        if chip in self.CHIP_JAILBREAKS:
+            compatible_methods = [m.value for m in self.CHIP_JAILBREAKS[chip]]
+
+        # Recommendations
+        recommendations = []
+        if not any(r.test_name == "Device Connectivity" and r.passed for r in self.results):
+            recommendations.append("Fix SSH connectivity")
+        if not any(r.test_name == "Root Access Verification" and r.passed for r in self.results):
+            recommendations.append("Need root access for jailbreak")
+        if any(r.test_name.startswith("Jailbreak Status") and "Jailbroken" in (r.output or "") for r in self.results):
+            recommendations.append("Device already jailbroken")
+        if not any(r.test_name == "Battery Level Check" and r.passed for r in self.results):
+            recommendations.append("Charge device before jailbreak")
+        if not any(r.test_name == "Storage Space Check" and r.passed for r in self.results):
+            recommendations.append("Free up storage space")
+        if pass_rate == 100:
+            recommendations.append("✓ Device ready for jailbreak")
+
+        report = DeviceTestReport(
+            device_id=self.device,
+            device_name=self.device_info.get("model", "Unknown"),
+            chip=self.device_info.get("chip", "Unknown"),
+            ios_version=self.device_info.get("ios", "Unknown"),
+            test_timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+            total_tests=total,
+            passed_tests=passed,
+            failed_tests=total - passed,
+            pass_rate=pass_rate,
+            estimated_jailbreak_time_min=jailbreak_time,
+            compatible_methods=compatible_methods,
+            tests=[asdict(r) for r in self.results],
+            recommendations=recommendations
+        )
+
+        return report
+
+    def print_report(self, report: DeviceTestReport):
+        """Print formatted test report"""
+        print(f"\n{'='*70}")
+        print(f"Device Test Report - {report.device_id}")
+        print(f"{'='*70}\n")
+
+        print(f"Device Information:")
+        print(f"  Name: {report.device_name}")
+        print(f"  Chip: {report.chip}")
+        print(f"  iOS: {report.ios_version}")
+        print(f"  Status: {report.pass_rate:.0f}% Ready\n")
+
+        print(f"Test Results ({report.passed_tests}/{report.total_tests} passed):\n")
+
+        for test in report.tests:
+            status = "✓ PASS" if test["passed"] else "✗ FAIL"
+            duration = test["duration_ms"]
+            print(f"{status} | {test['test_name']:40} | {duration:7.1f}ms")
+
+            if test.get("output"):
+                print(f"     Output: {test['output']}")
+            if test.get("error") and not test["passed"]:
+                print(f"     Error:  {test['error']}")
+            print()
+
+        if report.compatible_methods:
+            print(f"Compatible Jailbreak Methods:")
+            for method in report.compatible_methods:
+                print(f"  • {method}")
+            print(f"\nEstimated Jailbreak Time: {report.estimated_jailbreak_time_min} minutes\n")
+
+        print(f"Recommendations:")
+        for rec in report.recommendations:
+            print(f"  • {rec}")
+
+        print(f"\n{'='*70}\n")
+
+    def export_report(self, report: DeviceTestReport, output_file: Optional[Path] = None) -> str:
+        """Export report as JSON"""
+        json_str = json.dumps(asdict(report), indent=2)
+
+        if output_file:
+            output_file.write_text(json_str)
+            self.log(f"Report exported to: {output_file}")
+
+        return json_str
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Device Testing Suite - Comprehensive device validation"
+    )
+
+    parser.add_argument("--device", default="root@localhost", help="Device SSH target")
+    parser.add_argument("--export", help="Export report to JSON file")
+
+    args = parser.parse_args()
+
+    suite = DeviceTestSuite(args.device)
+    report = suite.run_all_tests()
+
+    suite.print_report(report)
+
+    if args.export:
+        output_file = Path(args.export)
+        suite.export_report(report, output_file)
+
+    # Exit code based on pass rate
+    sys.exit(0 if report.pass_rate == 100 else 1)
+
+if __name__ == "__main__":
+    main()

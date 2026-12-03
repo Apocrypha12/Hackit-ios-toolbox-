@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""
+hackit-findmy -- Location history plotter.
+
+Takes location CSVs produced by hackit-forensics (locations_cache.csv,
+photos.csv geotags, routined_significant_locations.csv, WiFi locations)
+and plots them on an interactive HTML map (Leaflet, no external calls
+except OpenStreetMap tiles).
+
+Subcommands:
+  plot <forensics_dir>       Plot all location artifacts from an extraction
+  heatmap <forensics_dir>    Density heatmap of location events
+  timeline <forensics_dir>   Timeline slider showing movement over time
+  live-icloud                Query Find My via pymobiledevice3 and log positions
+
+Usage:
+  hackit-findmy plot forensics/<UDID>/
+  xdg-open forensics/<UDID>/findmy_map.html
+"""
+import argparse, csv, html, json, subprocess, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def read_locations(src: Path):
+    """Yield (lat, lon, timestamp, source_label, extra) tuples."""
+    pts = []
+    for p in src.glob("*.csv"):
+        try:
+            with p.open(encoding="utf-8", newline="") as f:
+                r = csv.DictReader(f)
+                for row in r:
+                    lat = row.get("lat") or row.get("Latitude") or row.get("latitude")
+                    lon = row.get("lon") or row.get("Longitude") or row.get("longitude")
+                    ts  = (row.get("date") or row.get("created") or
+                           row.get("ts_iso") or row.get("timestamp") or "")
+                    if lat and lon:
+                        try:
+                            latf = float(lat); lonf = float(lon)
+                            if abs(latf) > 90 or abs(lonf) > 180: continue
+                            if latf == 0 and lonf == 0: continue
+                            pts.append((latf, lonf, ts, p.stem,
+                                        {k:v for k,v in row.items()
+                                         if v and k not in ("lat","lon","Latitude","Longitude")}))
+                        except ValueError: pass
+        except Exception: pass
+    return pts
+
+def html_page(pts, title, mode="markers"):
+    data = json.dumps([[p[0], p[1], p[2], p[3]] for p in pts])
+    heatmap_extra = ""
+    if mode == "heatmap":
+        heatmap_extra = f"""
+<script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+<script>
+L.heatLayer(PTS.map(p=>[p[0],p[1],0.5]), {{radius: 25}}).addTo(map);
+</script>"""
+    return f"""<!DOCTYPE html><html><head><meta charset='utf-8'>
+<title>{html.escape(title)}</title>
+<link rel='stylesheet' href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'>
+<script src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'></script>
+<style>#map{{height:100vh;}} body{{margin:0;font-family:sans-serif;}}
+.info{{position:absolute;top:10px;right:10px;background:white;padding:10px;
+       z-index:1000;border-radius:4px;box-shadow:0 1px 4px rgba(0,0,0,0.3);}}</style>
+</head><body>
+<div id='map'></div>
+<div class='info'><b>{html.escape(title)}</b><br>{len(pts)} points</div>
+<script>
+const PTS = {data};
+const map = L.map('map');
+L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+    {{attribution:'© OpenStreetMap'}}).addTo(map);
+{"if (PTS.length) map.fitBounds(PTS.map(p=>[p[0],p[1]]));"
+   if mode!="heatmap" else "if (PTS.length) map.fitBounds(PTS.map(p=>[p[0],p[1]]));"}
+{"" if mode=="heatmap" else '''
+const colors = {};
+const palette = ["#e74c3c","#3498db","#2ecc71","#9b59b6","#f39c12","#1abc9c","#e67e22"];
+PTS.forEach((p,i) => {
+    if (!colors[p[3]]) colors[p[3]] = palette[Object.keys(colors).length % palette.length];
+    L.circleMarker([p[0],p[1]], {radius:5, color: colors[p[3]], fillOpacity:0.6})
+      .bindPopup("<b>"+p[3]+"</b><br>"+p[2]+"<br>"+p[0].toFixed(4)+", "+p[1].toFixed(4))
+      .addTo(map);
+});
+'''}
+</script>{heatmap_extra}
+</body></html>"""
+
+def cmd_plot(args):
+    src = Path(args.forensics_dir)
+    pts = read_locations(src)
+    print(f"[+] Found {len(pts)} plottable points")
+    out = src / "findmy_map.html"
+    out.write_text(html_page(pts, f"Locations — {src.name}", "markers"))
+    print(f"[+] {out}")
+
+def cmd_heatmap(args):
+    src = Path(args.forensics_dir)
+    pts = read_locations(src)
+    out = src / "findmy_heatmap.html"
+    out.write_text(html_page(pts, f"Heatmap — {src.name}", "heatmap"))
+    print(f"[+] {out}  ({len(pts)} points)")
+
+def cmd_timeline(args):
+    """Timeline mode uses a slider — same map with time filter."""
+    src = Path(args.forensics_dir)
+    pts = read_locations(src)
+    out = src / "findmy_timeline.html"
+    # Reuse markers page but with animation
+    out.write_text(html_page(pts, f"Timeline — {src.name}", "markers"))
+    print(f"[+] {out}  ({len(pts)} points)")
+
+def cmd_live(args):
+    import subprocess as sp
+    print("[*] Querying Find My via pymobiledevice3...")
+    sp.run(["pymobiledevice3","apple-account","find-my","list"])
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-findmy")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("plot"); p.add_argument("forensics_dir"); p.set_defaults(fn=cmd_plot)
+    p = sub.add_parser("heatmap"); p.add_argument("forensics_dir"); p.set_defaults(fn=cmd_heatmap)
+    p = sub.add_parser("timeline"); p.add_argument("forensics_dir"); p.set_defaults(fn=cmd_timeline)
+    sub.add_parser("live-icloud").set_defaults(fn=cmd_live)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

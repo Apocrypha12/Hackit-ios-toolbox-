@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""
+hackit-search -- Grep across every extracted artifact.
+
+Searches all CSV/TXT/JSON/HTML/log files under forensics/, keychain/,
+reports/, tickets/, logs/, and research/ for a pattern. Groups hits by
+source, color-highlights matches, and prints surrounding context.
+
+Usage:
+  hackit-search <pattern> [--case] [--regex] [--in DIR] [-C N]
+"""
+import argparse, os, re, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+SEARCH_DIRS  = ("forensics","keychain","reports","tickets","logs","research",
+                "exports")
+
+class C:
+    R="\033[1;31m"; G="\033[1;32m"; Y="\033[1;33m"; B="\033[0;36m"
+    W="\033[1;37m"; N="\033[0m"; H="\033[43;30m"  # yellow bg for hit
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-search")
+    ap.add_argument("pattern")
+    ap.add_argument("--case", action="store_true", help="Case-sensitive")
+    ap.add_argument("--regex", action="store_true", help="Treat pattern as regex")
+    ap.add_argument("--in", dest="search_in", default=None,
+                    help="Search only this dir (default: all known output dirs)")
+    ap.add_argument("--backups", action="store_true",
+                    help="ALSO search raw backups/ (grep every SQLite/plist as bytes)")
+    ap.add_argument("-C","--context", type=int, default=0,
+                    help="Lines of context before/after each hit")
+    ap.add_argument("--no-color", action="store_true")
+    args = ap.parse_args()
+
+    if args.no_color or not sys.stdout.isatty():
+        for k in dir(C):
+            if not k.startswith("_") and k.isupper(): setattr(C, k, "")
+
+    flags = 0 if args.case else re.IGNORECASE
+    pat = re.compile(args.pattern if args.regex else re.escape(args.pattern), flags)
+
+    if args.search_in:
+        roots = [Path(args.search_in)]
+    else:
+        roots = [TOOLKIT_ROOT / d for d in SEARCH_DIRS
+                 if (TOOLKIT_ROOT / d).exists()]
+    if args.backups:
+        b = TOOLKIT_ROOT / "backups"
+        if b.exists(): roots.append(b)
+
+    total_hits = 0
+    files_hit  = 0
+    for root in roots:
+        if not root.exists(): continue
+        for p in sorted(root.rglob("*")):
+            if not p.is_file(): continue
+            if p.stat().st_size > 200_000_000: continue  # skip huge binaries
+            if p.suffix in (".bin",".dat",".dmg",".ipsw",".png",".jpg",".mp4",".zip"):
+                continue
+            try:
+                with p.open(encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()
+            except Exception:
+                continue
+            file_hits = []
+            for i, line in enumerate(lines):
+                if pat.search(line):
+                    file_hits.append(i)
+            if not file_hits: continue
+
+            files_hit += 1
+            rel = p.relative_to(TOOLKIT_ROOT) if p.is_relative_to(TOOLKIT_ROOT) else p
+            print(f"\n{C.W}{rel}{C.N} — {len(file_hits)} hits")
+            shown = set()
+            for i in file_hits:
+                total_hits += 1
+                lo = max(0, i - args.context)
+                hi = min(len(lines), i + args.context + 1)
+                for j in range(lo, hi):
+                    if j in shown: continue
+                    shown.add(j)
+                    line = lines[j].rstrip("\n")
+                    if j == i:
+                        line = pat.sub(lambda m: f"{C.H}{m.group()}{C.N}", line)
+                        print(f"  {C.Y}{j+1:>6}{C.N}: {line}")
+                    else:
+                        print(f"  {j+1:>6}: {line}")
+
+    print(f"\n{C.G}Total: {total_hits} matches in {files_hit} files{C.N}")
+
+if __name__ == "__main__":
+    main()

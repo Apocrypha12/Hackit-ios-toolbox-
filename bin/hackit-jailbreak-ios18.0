@@ -1,0 +1,341 @@
+#!/bin/bash
+#
+# iOS 18.0-18.1 Unified Jailbreak Router
+# Intelligent routing for iOS 18.0 and 18.1 (early iOS 18 versions)
+#
+# Usage: hackit-jailbreak-ios18.0 [--auto|--manual|--show-methods]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+AUTO_MODE=false
+DRY_RUN=false
+
+# ============================================================================
+# Device Detection for iOS 18.0-18.1
+# ============================================================================
+
+detect_ios18_0_device() {
+    log_info "Detecting device for iOS 18.0-18.1 jailbreak..."
+
+    # Get iOS version with early iOS 18 parsing
+    IOS_VERSION=$(ssh root@localhost -p 22 "cat /System/Library/CoreServices/SystemVersion.plist 2>/dev/null | grep -A1 ProductVersion | grep -oP '[\d.]+' | head -1" 2>/dev/null || echo "18.0")
+
+    # Get device model
+    DEVICE_MODEL=$(ssh root@localhost -p 22 "defaults read /var/mobile/Library/Lockdown/lockdownd ProductType 2>/dev/null" 2>/dev/null || echo "unknown")
+
+    # Get chip
+    DEVICE_CHIP=$(ssh root@localhost -p 22 "sysctl hw.machine 2>/dev/null | awk '{print \$NF}'" 2>/dev/null || echo "unknown")
+
+    log_ok "Device: $DEVICE_MODEL"
+    log_ok "iOS: $IOS_VERSION"
+    log_ok "Chip: $DEVICE_CHIP"
+
+    # Extract chip generation for iOS 18.0-18.1
+    case "$DEVICE_MODEL" in
+        iPhone11*)
+            CHIP_GEN="A13"
+            ;;
+        iPhone12*)
+            CHIP_GEN="A14"
+            ;;
+        iPhone13*)
+            CHIP_GEN="A15"
+            ;;
+        iPhone14*)
+            CHIP_GEN="A15"
+            ;;
+        iPhone15*)
+            CHIP_GEN="A16"
+            ;;
+        iPhone16*)
+            CHIP_GEN="A18"
+            ;;
+        iPad*)
+            CHIP_GEN="A-series"
+            ;;
+        *)
+            CHIP_GEN="unknown"
+            ;;
+    esac
+}
+
+is_ios18_0_version() {
+    local ios="$1"
+    [[ "$ios" =~ ^18\.[01]$ ]]
+}
+
+# ============================================================================
+# iOS 18.0-18.1 Jailbreak Routing
+# ============================================================================
+
+get_best_jailbreak_ios18_0() {
+    local ios="$1"
+    local chip="$2"
+
+    # iOS 18.0 routing (initial iOS 18 release)
+    if [[ "$ios" =~ ^18\.0 ]]; then
+        case "$chip" in
+            A9|A10|A11)
+                echo "palera1n"
+                ;;
+            A12|A13)
+                echo "dopamine"
+                ;;
+            A14|A15|A16)
+                echo "rerain"
+                ;;
+            A17|A18)
+                echo "rerain"
+                ;;
+            *)
+                echo "rerain"
+                ;;
+        esac
+        return 0
+    fi
+
+    # iOS 18.1 routing (early update)
+    if [[ "$ios" =~ ^18\.1 ]]; then
+        case "$chip" in
+            A9|A10|A11)
+                echo "palera1n"
+                ;;
+            A12|A13|A14)
+                echo "dopamine"
+                ;;
+            A15|A16|A17|A18)
+                echo "rerain"
+                ;;
+            *)
+                echo "rerain"
+                ;;
+        esac
+        return 0
+    fi
+
+    echo "unknown"
+    return 1
+}
+
+show_ios18_0_methods() {
+    echo ""
+    echo -e "${BOLD}${CYAN}iOS 18.0-18.1 Jailbreak Methods${NC}"
+    echo "═════════════════════════════════════════"
+    echo ""
+
+    echo -e "${GREEN}For iOS 18.0:${NC}"
+    echo "  Palera1n (A9-A11):"
+    echo "    Early iOS 18 support"
+    echo "    Command: hackit-palera1n"
+    echo ""
+    echo "  Dopamine (A12-A15):"
+    echo "    iOS 18.0 specific method"
+    echo "    Command: hackit-dopamine"
+    echo ""
+    echo "  ReRa1n (A12-A18):"
+    echo "    Full iOS 18.0 support (RECOMMENDED for A14+)"
+    echo "    Command: hackit-rerain"
+    echo ""
+
+    echo -e "${GREEN}For iOS 18.1:${NC}"
+    echo "  Palera1n (A9-A11):"
+    echo "    iOS 18.1 updated method"
+    echo "    Command: hackit-palera1n"
+    echo ""
+    echo "  Dopamine (A12-A14):"
+    echo "    iOS 18.1 extended support"
+    echo "    Command: hackit-dopamine"
+    echo ""
+    echo "  ReRa1n (A15-A18):"
+    echo "    iOS 18.1 recommended (RECOMMENDED for A15+)"
+    echo "    Command: hackit-rerain"
+    echo ""
+    echo "  Serotonin (A12-A15):"
+    echo "    iOS 18.1 alternative (newer method)"
+    echo "    Command: hackit-serotonin"
+    echo ""
+}
+
+execute_jailbreak_ios18_0() {
+    local best_method="$1"
+    local ios_version="$2"
+
+    log_info "Best method for iOS $ios_version: $best_method"
+    echo ""
+
+    case "$best_method" in
+        palera1n)
+            log_info "Using Palera1n for iOS 18.0-18.1"
+            "$TOOLKIT_DIR/bin/hackit-palera1n" || return 1
+            ;;
+        dopamine)
+            log_info "Using Dopamine for iOS 18.0-18.1"
+            "$TOOLKIT_DIR/bin/hackit-dopamine" || return 1
+            ;;
+        serotonin)
+            log_info "Using Serotonin for iOS 18.1"
+            "$TOOLKIT_DIR/bin/hackit-serotonin" || return 1
+            ;;
+        rerain)
+            log_info "Using ReRa1n for iOS 18.0-18.1"
+            "$TOOLKIT_DIR/bin/hackit-rerain" || return 1
+            ;;
+        *)
+            log_err "No suitable jailbreak found"
+            return 1
+            ;;
+    esac
+}
+
+# ============================================================================
+# iOS 18.0-18.1 Specific Patches
+# ============================================================================
+
+apply_ios18_0_patches() {
+    log_info "Applying iOS 18.0-18.1 jailbreak stabilization patches..."
+
+    ssh root@localhost -p 22 << 'SSHCMD' 2>/dev/null || true
+# iOS 18.0-18.1 specific patches
+
+# 1. Basic trust cache handling (less strict than 18.2+)
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist DisableTrustCache -bool true 2>/dev/null || true
+
+# 2. RW mount for iOS 18
+mount -o rw,remount / 2>/dev/null || mount -uw / 2>/dev/null || true
+
+# 3. SSH daemon startup
+launchctl load /Library/LaunchDaemons/com.openssh.sshd.plist 2>/dev/null || true
+
+# 4. Load substrate if available
+if [ -f /Library/MobileSubstrate/MobileSubstrate.dylib ]; then
+    launchctl load /Library/LaunchDaemons/com.saurik.Substrate.daemon.plist 2>/dev/null || true
+fi
+
+# 5. iOS 18 filesystem verification
+fsck_apfs -n / 2>/dev/null || true
+SSHCMD
+
+    log_ok "iOS 18.0-18.1 patches applied"
+}
+
+# ============================================================================
+# Main Execution
+# ============================================================================
+
+main() {
+    # Parse arguments
+    for arg in "$@"; do
+        case "$arg" in
+            --auto)
+                AUTO_MODE=true
+                ;;
+            --show-methods)
+                show_ios18_0_methods
+                exit 0
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                ;;
+        esac
+    done
+
+    clear
+
+    echo ""
+    echo -e "${BOLD}${CYAN}╔═════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${CYAN}║  iOS 18.0-18.1 Unified Jailbreak  ║${NC}"
+    echo -e "${BOLD}${CYAN}╚═════════════════════════════════════╝${NC}"
+    echo ""
+
+    log_init "iOS 18.0-18.1 Jailbreak Router" "Early iOS 18 Support"
+
+    # Detect device
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "Cannot connect to device"
+        echo ""
+        echo "Device must be:"
+        echo "  ✓ Running iOS 18.0 or 18.1"
+        echo "  ✓ Connected via USB"
+        echo "  ✓ With SSH enabled"
+        exit 1
+    fi
+
+    progress_init 3 "Analyzing device"
+
+    detect_ios18_0_device
+    progress_update 1 "Detected"
+
+    # Verify iOS 18.0-18.1
+    if ! is_ios18_0_version "$IOS_VERSION"; then
+        log_err "Device is running iOS $IOS_VERSION"
+        log_info "This tool is for iOS 18.0 and 18.1"
+        log_info "For iOS 18.2+, use: hackit-jailbreak-ios18"
+        exit 1
+    fi
+
+    log_ok "iOS 18.0-18.1 detected"
+    progress_update 2 "Verified"
+
+    # Find best jailbreak method
+    BEST_METHOD=$(get_best_jailbreak_ios18_0 "$IOS_VERSION" "$CHIP_GEN")
+    log_ok "Best method: $BEST_METHOD"
+    progress_update 3 "Analyzed"
+
+    progress_complete
+    echo ""
+
+    # Show options
+    if [ "$AUTO_MODE" = false ]; then
+        echo -e "${CYAN}Available methods:${NC}"
+        show_ios18_0_methods
+
+        echo -n "Continue with $BEST_METHOD? (y/n): "
+        read -r confirm
+        if [ "$confirm" != "y" ]; then
+            log_info "Jailbreak cancelled"
+            exit 0
+        fi
+    fi
+
+    echo ""
+
+    # Execute jailbreak
+    if [ "$DRY_RUN" = false ]; then
+        execute_jailbreak_ios18_0 "$BEST_METHOD" "$IOS_VERSION" || {
+            log_err "Jailbreak execution failed"
+            exit 1
+        }
+
+        # Apply iOS 18.0-18.1 specific patches
+        apply_ios18_0_patches
+
+        log_ok "iOS 18.0-18.1 jailbreak complete"
+        log_summary "success" "Device jailbroken for iOS 18.0-18.1"
+    else
+        log_warn "DRY RUN: Would execute $BEST_METHOD"
+        echo ""
+        echo "To execute: hackit-jailbreak-ios18.0 --auto"
+    fi
+
+    echo ""
+    echo -e "${CYAN}Next steps:${NC}"
+    echo "  1. Reboot device (optional)"
+    echo "  2. hackit-health-check      # Verify jailbreak"
+    echo "  3. hackit-fingerprint-locks # Detect locks"
+    echo "  4. hackit-unlock --auto     # Remove locks"
+    echo ""
+}
+
+main "$@"

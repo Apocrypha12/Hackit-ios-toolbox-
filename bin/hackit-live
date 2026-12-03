@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""
+hackit-live -- Live extraction from a jailbroken iOS device.
+
+Everything here needs SSH to the device (port 22 or 44 with 'alpine').
+
+Commands:
+  fs-dump [remote_path]  Tar the entire filesystem (or a subpath) to fs/
+  screenshot             Pull a live screenshot via pymobiledevice3
+  syslog [--seconds N]   Capture live syslog for N seconds (default 30)
+  processes              Snapshot running process list
+  ps-tree                Full ps -aux from the device
+  net                    Active network connections (netstat -an) + arp
+  disk                   df -h + mount table
+  system-info            uname + sysctl + battery + memory
+  push-tokens            Extract APNS push tokens (needs jailbreak)
+  everything             Run every command in sequence to live/<timestamp>/
+"""
+from __future__ import annotations
+import argparse, datetime, os, shutil, subprocess, sys, time
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+OUT = TOOLKIT_ROOT / "live"
+
+def sh(*a, capture=False, timeout=None):
+    if capture:
+        r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    return subprocess.run(list(a), timeout=timeout).returncode
+
+def open_tunnel():
+    for port, pwd in [("22","alpine"),("44","alpine"),("22","root")]:
+        subprocess.run(["pkill","-f","iproxy 2222"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc,_,_ = sh("sshpass","-p",pwd,"ssh",
+                    "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+                    "-p","2222","root@localhost","true", capture=True)
+        if rc == 0:
+            print(f"[+] SSH open (port {port})")
+            return port, pwd, proc
+        proc.terminate()
+    print("[-] No SSH port answered."); return None
+
+def run_ssh(pwd, cmd, timeout=60, capture=False):
+    args = ["sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+            "-p","2222","root@localhost", cmd]
+    if capture:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    return subprocess.run(args, timeout=timeout).returncode
+
+def stamp_dir():
+    d = OUT / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    d.mkdir(parents=True, exist_ok=True); return d
+
+def cmd_fs_dump(args):
+    tunnel = open_tunnel()
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try:
+        out = stamp_dir(); out /= "fs.tar.gz"
+        remote = args.remote_path or "/"
+        print(f"[*] Streaming {remote} from device -> {out}")
+        # Exclude giant/useless dirs, follow symlinks off
+        excludes = " --exclude='./private/var/mobile/Media/DCIM' " \
+                   "--exclude='./System/Library' --exclude='./private/var/db/analyticsd' " \
+                   "--exclude='./private/var/db/dyld'"
+        remote_cmd = (f"cd {remote} && tar czf - . {excludes} 2>/dev/null")
+        with out.open("wb") as fh:
+            p = subprocess.Popen(
+                ["sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+                 "-p","2222","root@localhost", remote_cmd], stdout=fh)
+            p.wait()
+        print(f"[+] Wrote {out} ({out.stat().st_size//(1024*1024)}MB)")
+    finally: proc.terminate()
+
+def cmd_screenshot(args):
+    if not shutil.which("pymobiledevice3"):
+        print("[-] pymobiledevice3 missing (pip install pymobiledevice3)")
+        sys.exit(1)
+    out = stamp_dir() / "screenshot.png"
+    print(f"[*] Capturing screenshot -> {out}")
+    sh("pymobiledevice3","developer","dvt","screenshot", str(out))
+
+def cmd_syslog(args):
+    tunnel = open_tunnel()
+    if not tunnel:
+        # Try pymobiledevice3 first
+        if shutil.which("pymobiledevice3"):
+            out = stamp_dir() / "syslog.log"
+            print(f"[*] pymobiledevice3 syslog for {args.seconds}s -> {out}")
+            p = subprocess.Popen(["pymobiledevice3","syslog","live"],
+                                 stdout=open(out,"w"))
+            time.sleep(args.seconds); p.terminate()
+            return
+        sys.exit(1)
+    _, pwd, proc = tunnel
+    try:
+        out = stamp_dir() / "syslog.log"
+        print(f"[*] Streaming syslog for {args.seconds}s -> {out}")
+        with out.open("w") as fh:
+            p = subprocess.Popen(
+                ["sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+                 "-p","2222","root@localhost","syslog -w -T local"],
+                stdout=fh)
+            time.sleep(args.seconds); p.terminate()
+        print(f"[+] Wrote {out}")
+    finally: proc.terminate()
+
+def _one_shot(pwd, remote_cmd, out_name):
+    out = stamp_dir() / out_name
+    rc, so, se = run_ssh(pwd, remote_cmd, timeout=30, capture=True)
+    out.write_text(so + ("\n[stderr]\n"+se if se else ""))
+    print(f"[+] {out}")
+
+def cmd_processes(args):
+    tunnel = open_tunnel()
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try: _one_shot(pwd, "ps aux 2>/dev/null || ps -ef", "processes.txt")
+    finally: proc.terminate()
+
+def cmd_ps_tree(args):
+    tunnel = open_tunnel();
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try: _one_shot(pwd, "ps -aux", "ps_aux.txt")
+    finally: proc.terminate()
+
+def cmd_net(args):
+    tunnel = open_tunnel()
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try:
+        _one_shot(pwd,
+            "netstat -an 2>/dev/null; echo '---'; arp -a 2>/dev/null; "
+            "echo '---'; route -n 2>/dev/null || netstat -rn",
+            "network.txt")
+    finally: proc.terminate()
+
+def cmd_disk(args):
+    tunnel = open_tunnel()
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try: _one_shot(pwd, "df -h; echo ---; mount", "disk.txt")
+    finally: proc.terminate()
+
+def cmd_system_info(args):
+    tunnel = open_tunnel()
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try: _one_shot(pwd,
+        "uname -a; echo ---; sysctl -a 2>/dev/null | head -100; "
+        "echo ---; sw_vers 2>/dev/null; echo ---; ioreg -c AppleARMPMUCharger 2>/dev/null | head -20",
+        "system_info.txt")
+    finally: proc.terminate()
+
+def cmd_push_tokens(args):
+    tunnel = open_tunnel()
+    if not tunnel: sys.exit(1)
+    _, pwd, proc = tunnel
+    try:
+        _one_shot(pwd,
+            "sqlite3 /var/mobile/Library/BulletinBoard/SectionInfo.mailboxes "
+            "'SELECT DISTINCT SectionID FROM SectionInfo' 2>/dev/null; "
+            "echo ---; grep -a -r 'push_token' /var/mobile/Library/Preferences/ "
+            "2>/dev/null | head -30", "push_tokens.txt")
+    finally: proc.terminate()
+
+def cmd_everything(args):
+    for fn in (cmd_system_info, cmd_disk, cmd_net, cmd_processes,
+               cmd_push_tokens, cmd_screenshot):
+        try: fn(args)
+        except Exception as e: print(f"[!] {fn.__name__}: {e}")
+    print(f"[+] Done. Output under {OUT}/")
+
+def cmd_screen_record(args):
+    """QuickTime screen recording via pymobiledevice3."""
+    if not shutil.which("pymobiledevice3"):
+        print("[-] pymobiledevice3 missing (pip install pymobiledevice3)")
+        sys.exit(1)
+    out = stamp_dir() / f"screen.{args.format}"
+    print(f"[*] Recording screen to {out}. Ctrl-C to stop.")
+    if args.format == "mp4":
+        subprocess.run(["pymobiledevice3","developer","dvt","screencast",
+                        "--output", str(out)])
+    else:
+        # Fallback: rapid screenshot loop
+        i = 0
+        try:
+            while True:
+                fp = out.parent / f"frame_{i:06d}.png"
+                subprocess.run(["pymobiledevice3","developer","dvt","screenshot",
+                                str(fp)], capture_output=True)
+                i += 1
+                time.sleep(1.0/args.fps if args.fps else 0.5)
+        except KeyboardInterrupt:
+            print(f"\n[+] Captured {i} frames in {out.parent}/")
+
+def cmd_file_pull(args):
+    """Pull files from device via pymobiledevice3 AFC."""
+    if not shutil.which("pymobiledevice3"):
+        print("[-] pymobiledevice3 missing"); sys.exit(1)
+    out = stamp_dir() / "pulled"; out.mkdir(exist_ok=True)
+    print(f"[*] Pulling {args.remote_path} -> {out}")
+    subprocess.run(["pymobiledevice3","afc","pull",
+                    args.remote_path, str(out)])
+
+def cmd_file_push(args):
+    if not shutil.which("pymobiledevice3"):
+        print("[-] pymobiledevice3 missing"); sys.exit(1)
+    print(f"[*] Pushing {args.local_path} -> device:{args.remote_path}")
+    subprocess.run(["pymobiledevice3","afc","push",
+                    args.local_path, args.remote_path])
+
+def cmd_file_ls(args):
+    if not shutil.which("pymobiledevice3"):
+        print("[-] pymobiledevice3 missing"); sys.exit(1)
+    subprocess.run(["pymobiledevice3","afc","ls", args.remote_path])
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-live")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("fs-dump"); p.add_argument("remote_path", nargs="?"); p.set_defaults(fn=cmd_fs_dump)
+    sub.add_parser("screenshot").set_defaults(fn=cmd_screenshot)
+    p = sub.add_parser("syslog"); p.add_argument("--seconds", type=int, default=30); p.set_defaults(fn=cmd_syslog)
+    sub.add_parser("processes").set_defaults(fn=cmd_processes)
+    sub.add_parser("ps-tree").set_defaults(fn=cmd_ps_tree)
+    sub.add_parser("net").set_defaults(fn=cmd_net)
+    sub.add_parser("disk").set_defaults(fn=cmd_disk)
+    sub.add_parser("system-info").set_defaults(fn=cmd_system_info)
+    sub.add_parser("push-tokens").set_defaults(fn=cmd_push_tokens)
+    sub.add_parser("everything").set_defaults(fn=cmd_everything)
+    p = sub.add_parser("screen-record")
+    p.add_argument("--format", choices=["mp4","png"], default="mp4")
+    p.add_argument("--fps", type=int, default=None); p.set_defaults(fn=cmd_screen_record)
+    p = sub.add_parser("file-pull"); p.add_argument("remote_path"); p.set_defaults(fn=cmd_file_pull)
+    p = sub.add_parser("file-push"); p.add_argument("local_path")
+    p.add_argument("remote_path"); p.set_defaults(fn=cmd_file_push)
+    p = sub.add_parser("file-ls"); p.add_argument("remote_path", nargs="?", default="/")
+    p.set_defaults(fn=cmd_file_ls)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

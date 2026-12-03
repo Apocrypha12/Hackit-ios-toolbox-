@@ -1,0 +1,286 @@
+#!/bin/bash
+#
+# iOS MDM Profile Removal Tool
+# Remove Mobile Device Management profiles from device
+# Methods: SSH, ramdisk, jailbreak database manipulation
+#
+# Usage: hackit-mdm-remove [method]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+source "$TOOLKIT_DIR/lib/hackit-recovery.sh"
+
+# Source Phase 3 backup library
+source "$TOOLKIT_DIR/lib/hackit-backup.sh"
+
+# Trap errors for automatic recovery
+trap 'trap_error ${LINENO} $?' ERR
+
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log_info() { echo -e "${CYAN}[*]${NC} $*"; }
+log_ok()   { echo -e "${GREEN}[+]${NC} $*"; }
+log_err()  { echo -e "${RED}[-]${NC} $*"; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $*"; }
+
+show_help() {
+    cat << 'EOF'
+iOS MDM Profile Removal - Remove Mobile Device Management profiles
+
+Usage: hackit-mdm-remove [method]
+
+Methods:
+  ssh-remove          - Remove via SSH (jailbroken device)
+  database-remove     - Remove from MDM database
+  lockdown-remove     - Remove lockdown MDM entries
+  full-clean          - Complete MDM cleanup
+  ramdisk-remove      - Remove via ramdisk
+
+⚠️  WARNING: Requires jailbroken device or ramdisk access
+
+Supports iOS 10-18+ (MDM profile removal)
+
+Examples:
+  hackit-mdm-remove ssh-remove
+  hackit-mdm-remove full-clean
+  hackit-mdm-remove ramdisk-remove
+EOF
+}
+
+# Method 1: SSH MDM Removal
+ssh_mdm_remove() {
+    log_info "MDM Removal via SSH"
+    log_warn "Device must be jailbroken with SSH access"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed. Device not jailbroken or SSH unavailable."
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing MDM profiles..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing MDM profiles..."
+
+# Remove MDM configuration
+find /var/mobile/Library -name "*mdm*" -delete 2>/dev/null
+find /var/mobile/Library -name "*profile*" -delete 2>/dev/null
+
+# Remove MDM agent
+rm -rf /var/mobile/Library/ConfigurationProfiles 2>/dev/null || true
+
+# Remove Mobile Device Management
+rm -rf /var/mobile/Library/MDM 2>/dev/null || true
+
+# Remove from preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.LaunchServices.DisabledTypes 2>/dev/null || true
+
+# Remove enrollment profiles
+rm -rf /var/Preferences/SystemConfiguration/com.apple.mdm* 2>/dev/null || true
+
+echo "[+] MDM profiles removed"
+killall SpringBoard
+SSHCMD
+
+    log_ok "MDM profiles removed via SSH"
+}
+
+# Method 2: Database Removal
+database_remove() {
+    log_info "MDM Removal via Database"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing MDM database..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing MDM databases..."
+
+# Remove MDM database
+rm -f /var/mobile/Library/ConfigurationProfiles/ConfigurationProfiles.plist 2>/dev/null || true
+
+# Remove MDM cache
+rm -rf /var/mobile/Library/Caches/com.apple.mdm 2>/dev/null || true
+
+# Remove preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.mdm 2>/dev/null || true
+
+# Remove LaunchAgent
+rm -f /var/mobile/Library/LaunchAgents/com.apple.mdm* 2>/dev/null || true
+
+echo "[+] MDM databases removed"
+SSHCMD
+
+    log_ok "MDM database removed"
+}
+
+# Method 3: Lockdown MDM Removal
+lockdown_remove() {
+    log_info "MDM Removal via Lockdown"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing lockdown MDM entries..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing lockdown MDM entries..."
+
+# Remove from lockdown plist
+if [ -f /var/mobile/Library/Lockdown/lockdownd.plist ]; then
+    defaults delete /var/mobile/Library/Lockdown/lockdownd MDMConfiguration 2>/dev/null || true
+    defaults delete /var/mobile/Library/Lockdown/lockdownd MDMEnrollmentState 2>/dev/null || true
+fi
+
+# Remove MDM keys
+rm -f /var/mobile/Library/Lockdown/MDM* 2>/dev/null || true
+
+echo "[+] Lockdown MDM entries removed"
+SSHCMD
+
+    log_ok "Lockdown MDM entries removed"
+}
+
+# Method 4: Full MDM Cleanup
+full_clean() {
+    log_info "Full MDM Profile Cleanup"
+    log_warn "This removes all MDM-related data"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Running comprehensive MDM cleanup..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Running comprehensive MDM cleanup..."
+
+# Step 1: Remove configuration profiles
+rm -rf /var/mobile/Library/ConfigurationProfiles 2>/dev/null || true
+
+# Step 2: Remove MDM directory
+rm -rf /var/mobile/Library/MDM 2>/dev/null || true
+
+# Step 3: Remove system MDM config
+rm -rf /var/Preferences/SystemConfiguration/com.apple.mdm* 2>/dev/null || true
+
+# Step 4: Remove from lockdown
+rm -f /var/mobile/Library/Lockdown/MDM* 2>/dev/null || true
+
+# Step 5: Clear all profile-related files
+find /var/mobile/Library -iname "*profile*" -delete 2>/dev/null || true
+find /var/mobile/Library -iname "*mdm*" -delete 2>/dev/null || true
+find /var/mobile/Library -iname "*enrollment*" -delete 2>/dev/null || true
+
+# Step 6: Remove caches
+rm -rf /var/mobile/Library/Caches/com.apple.mdm 2>/dev/null || true
+
+# Step 7: Remove LaunchAgents
+rm -f /var/mobile/Library/LaunchAgents/com.apple.mdm* 2>/dev/null || true
+
+# Step 8: Reset MDM state
+defaults write /var/mobile/Library/Preferences/com.apple.mobile.device.EnterpriseMode -int 0 2>/dev/null || true
+
+echo "[+] Full MDM cleanup complete"
+SSHCMD
+
+    log_ok "Full MDM cleanup complete"
+}
+
+# Method 5: Ramdisk MDM Removal
+ramdisk_remove() {
+    log_info "MDM Removal via Ramdisk"
+    log_warn "Device must be in DFU mode"
+
+    log_info "Building SSHRD ramdisk..."
+    cd "$TOOLKIT_DIR/tools/SSHRD_Script" 2>/dev/null || {
+        log_err "SSHRD_Script not found. Run option 1 (Complete Installation) first."
+        return 1
+    }
+
+    ./sshrd.sh "" || {
+        log_err "SSHRD boot failed"
+        return 1
+    }
+
+    sleep 2
+    log_ok "Ramdisk booted"
+    log_info "Removing MDM from mounted filesystem..."
+
+    ssh -o ConnectTimeout=10 root@localhost << 'SSHCMD'
+echo "[*] Removing MDM from mounted filesystem..."
+
+MOUNT="/mnt"
+
+# Remove MDM configuration
+rm -rf "$MOUNT/var/mobile/Library/ConfigurationProfiles" 2>/dev/null || true
+rm -rf "$MOUNT/var/mobile/Library/MDM" 2>/dev/null || true
+rm -rf "$MOUNT/var/Preferences/SystemConfiguration/com.apple.mdm*" 2>/dev/null || true
+
+# Remove profile-related files
+find "$MOUNT/var/mobile/Library" -iname "*profile*" -delete 2>/dev/null || true
+find "$MOUNT/var/mobile/Library" -iname "*mdm*" -delete 2>/dev/null || true
+
+echo "[+] MDM removed from mounted filesystem"
+SSHCMD
+
+    log_ok "MDM removal via ramdisk complete"
+}
+
+# Main entry point
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    show_help
+    exit 0
+fi
+
+METHOD="${1:-ssh-remove}"
+
+log_info "iOS MDM Profile Removal"
+log_info "Method: $METHOD"
+echo ""
+
+case "$METHOD" in
+    ssh-remove)
+        ssh_mdm_remove
+        ;;
+    database-remove)
+        database_remove
+        ;;
+    lockdown-remove)
+        lockdown_remove
+        ;;
+    full-clean)
+        full_clean
+        ;;
+    ramdisk-remove)
+        ramdisk_remove
+        ;;
+    *)
+        log_err "Unknown method: $METHOD"
+        show_help
+        exit 1
+        ;;
+esac
+
+log_ok "MDM removal operation complete"

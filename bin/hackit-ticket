@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""
+hackit-ticket -- Activation ticket capture/apply.
+
+Tickets are UDID-locked by Apple. This tool lets you:
+  capture   Save the current device's activation record while it's activated.
+  apply     Push a captured record back to the SAME device later.
+  list      Show tickets in ./tickets/.
+  info      Show ticket metadata (which device, iOS, when captured).
+
+Cross-device transplanting is intentionally not supported: it doesn't work
+against real Apple servers because Apple's cert chain is UDID-bound. Use
+this for your own devices only -- e.g. capture before an erase so you can
+skip Setup Assistant afterward.
+
+Usage:
+  hackit-ticket capture [--label NAME]
+  hackit-ticket list
+  hackit-ticket info <ticket>
+  hackit-ticket apply <ticket>       (needs the same UDID or a jailbroken device with SSH)
+"""
+
+from __future__ import annotations
+import argparse, base64, datetime, json, os, plistlib, subprocess, sys, tempfile
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+TICKETS_DIR  = TOOLKIT_ROOT / "tickets"
+
+class C:
+    R="\033[1;31m";G="\033[1;32m";Y="\033[1;33m";B="\033[0;36m";N="\033[0m"
+def info(m): print(f"{C.Y}[*]{C.N} {m}", flush=True)
+def ok(m):   print(f"{C.G}[+]{C.N} {m}", flush=True)
+def err(m):  print(f"{C.R}[-]{C.N} {m}", file=sys.stderr, flush=True)
+
+def sh_out(*a, timeout=10, input=None):
+    try:
+        r = subprocess.run(list(a), capture_output=True, text=True,
+                           timeout=timeout, input=input, check=False)
+        return r.returncode, r.stdout, r.stderr
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        return -1, "", str(e)
+
+def get_device_info():
+    rc, out, _ = sh_out("ideviceinfo", timeout=8)
+    if rc != 0: return None
+    d = {}
+    for line in out.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1); d[k.strip()] = v.strip()
+    return d
+
+def require_activated(devinfo):
+    if devinfo.get("ActivationState") != "Activated":
+        err(f"Device is '{devinfo.get('ActivationState')}', not Activated.")
+        err("Capture only works from an already-activated device.")
+        sys.exit(1)
+
+def capture(args):
+    if os.geteuid() != 0:
+        err("Needs root for USB access. Re-run with sudo."); sys.exit(1)
+    dev = get_device_info()
+    if not dev:
+        err("No device detected in normal mode."); sys.exit(1)
+    require_activated(dev)
+
+    TICKETS_DIR.mkdir(exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    label = args.label or dev.get("SerialNumber", "unknown")
+    fname = TICKETS_DIR / f"{label}-{stamp}.ticket.plist"
+    metaf = fname.with_suffix(".meta.json")
+
+    info(f"Capturing activation record for {dev.get('ProductType')} "
+         f"(SN {dev.get('SerialNumber')}, iOS {dev.get('ProductVersion')})...")
+
+    # There are two components to fully re-apply activation:
+    #  1. The ActivationRecord from lockdownd (public via ideviceinfo --domain)
+    #  2. The DeviceCertificate the device stored after Albert issued it
+    rc, ar_xml, e = sh_out("ideviceinfo", "-x",
+                           "--domain", "com.apple.mobile.data_sync",
+                           timeout=10)
+    # The above domain often works; if not, try the activation domain
+    rc2, ar2_xml, _ = sh_out("ideviceinfo", "-x",
+                             "--domain", "com.apple.mobile.activation",
+                             timeout=10)
+    activation_xml = ar2_xml if rc2 == 0 and ar2_xml else ar_xml
+
+    if not activation_xml.strip():
+        err("Could not read any activation-domain plist from the device.")
+        err("Some iOS versions restrict this. If jailbroken, try SSH-based capture "
+            "with --via-ssh (dumps /var/root/Library/Lockdown/activation_records/).")
+        if not args.via_ssh: sys.exit(1)
+
+    if args.via_ssh:
+        # Pull the raw record via SSH from the jailbroken device
+        info("Falling back to SSH -- reading /var/root/Library/Lockdown/...")
+        # Try common jailbreak ports
+        for port in ("22", "44"):
+            subprocess.run(["pkill", "-f", "iproxy 2222"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(["iproxy", "2222", port],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            import time; time.sleep(2)
+            rc, out, _ = sh_out(
+                "sshpass", "-p", "alpine", "ssh",
+                "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=5",
+                "-p", "2222", "root@localhost",
+                "cat /var/root/Library/Lockdown/activation_records/*.plist 2>/dev/null || "
+                "cat /private/var/root/Library/Lockdown/activation_records/*.plist 2>/dev/null",
+                timeout=15)
+            proc.terminate()
+            if rc == 0 and out.strip():
+                activation_xml = out
+                ok(f"Captured via SSH on port {port}")
+                break
+        else:
+            err("SSH capture failed on both ports 22 and 44.")
+            sys.exit(1)
+
+    # Save the ticket + metadata
+    fname.write_text(activation_xml)
+    meta = {
+        "captured_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "SerialNumber": dev.get("SerialNumber"),
+        "UniqueDeviceID": dev.get("UniqueDeviceID"),
+        "ProductType": dev.get("ProductType"),
+        "ProductVersion": dev.get("ProductVersion"),
+        "BuildVersion": dev.get("BuildVersion"),
+        "ActivationState": dev.get("ActivationState"),
+        "ticket_size_bytes": len(activation_xml.encode()),
+        "capture_method": "ssh" if args.via_ssh else "lockdown",
+    }
+    metaf.write_text(json.dumps(meta, indent=2))
+    ok(f"Ticket:    {fname.relative_to(TOOLKIT_ROOT)}")
+    ok(f"Metadata:  {metaf.relative_to(TOOLKIT_ROOT)}")
+    info(f"\nThis ticket is UDID-locked to {dev.get('UniqueDeviceID')}.")
+    info("Apply it back to the same device with:")
+    info(f"  sudo hackit-ticket apply {fname.name}")
+
+def list_tickets(args):
+    TICKETS_DIR.mkdir(exist_ok=True)
+    tickets = sorted(TICKETS_DIR.glob("*.ticket.plist"))
+    if not tickets:
+        info("No tickets captured yet. Run: sudo hackit-ticket capture")
+        return
+    print(f"{'File':<45} {'Model':<15} {'iOS':<10} {'Serial':<12} Captured")
+    print("-" * 100)
+    for t in tickets:
+        m = t.with_suffix(".meta.json")
+        meta = {}
+        if m.exists():
+            try: meta = json.loads(m.read_text())
+            except Exception: pass
+        print(f"{t.name:<45} {meta.get('ProductType','?'):<15} "
+              f"{meta.get('ProductVersion','?'):<10} "
+              f"{meta.get('SerialNumber','?'):<12} "
+              f"{meta.get('captured_at','?')}")
+
+def ticket_info(args):
+    p = TICKETS_DIR / args.ticket if not Path(args.ticket).exists() else Path(args.ticket)
+    m = p.with_suffix(".meta.json")
+    if not p.exists():
+        err(f"Ticket not found: {p}"); sys.exit(1)
+    if m.exists():
+        print(json.dumps(json.loads(m.read_text()), indent=2))
+    else:
+        info(f"No metadata sidecar. Ticket size: {p.stat().st_size} bytes")
+
+def apply_ticket(args):
+    if os.geteuid() != 0:
+        err("Needs root for USB access. Re-run with sudo."); sys.exit(1)
+    p = TICKETS_DIR / args.ticket if not Path(args.ticket).exists() else Path(args.ticket)
+    m = p.with_suffix(".meta.json")
+    if not p.exists():
+        err(f"Ticket not found: {p}"); sys.exit(1)
+
+    dev = get_device_info()
+    if not dev:
+        err("No device connected in normal mode."); sys.exit(1)
+    if m.exists():
+        meta = json.loads(m.read_text())
+        if meta.get("UniqueDeviceID") and meta["UniqueDeviceID"] != dev.get("UniqueDeviceID"):
+            err(f"UDID mismatch! Ticket was captured on:")
+            err(f"  {meta['UniqueDeviceID']}")
+            err(f"Current device is:")
+            err(f"  {dev.get('UniqueDeviceID')}")
+            err("Apple binds activation to UDID. This ticket won't work here.")
+            if not args.force:
+                err("Use --force to try anyway (will almost certainly fail).")
+                sys.exit(1)
+
+    info(f"Applying ticket via ideviceactivation activate-offline...")
+    rc, out, e = sh_out("ideviceactivation", "activate-offline", str(p), timeout=30)
+    print(out)
+    if e: print(e, file=sys.stderr)
+    if rc == 0:
+        ok("ideviceactivation returned success. Check the device.")
+    else:
+        err(f"ideviceactivation returned rc={rc}.")
+        info("If your device is jailbroken, we can also push the record via SSH:")
+        info("  Copies ticket to /var/root/Library/Lockdown/activation_records/")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-ticket",
+        description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    p = sub.add_parser("capture", help="Save the current device's activation ticket")
+    p.add_argument("--label", help="Custom filename label (default: device serial)")
+    p.add_argument("--via-ssh", action="store_true",
+                   help="Read the ticket from the device's filesystem over SSH "
+                        "(requires jailbreak; more reliable on iOS 16+)")
+    p.set_defaults(fn=capture)
+
+    sub.add_parser("list", help="List captured tickets").set_defaults(fn=list_tickets)
+
+    p = sub.add_parser("info", help="Show a ticket's metadata")
+    p.add_argument("ticket")
+    p.set_defaults(fn=ticket_info)
+
+    p = sub.add_parser("apply", help="Push a captured ticket back to the device")
+    p.add_argument("ticket")
+    p.add_argument("--force", action="store_true",
+                   help="Skip UDID match check (will almost certainly fail)")
+    p.set_defaults(fn=apply_ticket)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

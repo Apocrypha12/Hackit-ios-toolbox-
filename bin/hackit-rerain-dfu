@@ -1,0 +1,89 @@
+#!/bin/bash
+#
+# ReRa1n DFU Boot & Jailbreak Wrapper
+# For A12-A16 devices (iPhone XR, XS, 11, 12, 13, 14)
+#
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RERAIN_BIN="${RERAIN_BIN:-rerain}"
+
+log_info() { echo "[*] $1"; }
+log_ok() { echo "[+] $1"; }
+log_err() { echo "[-] $1" >&2; }
+
+usage() {
+    cat << USAGE
+ReRa1n DFU Jailbreak Wrapper
+
+Usage: $0 [OPTIONS] <device_model> <ios_version>
+
+DEVICE_MODEL:
+  iPhone11,8    (iPhone XR)
+  iPhone11,2    (iPhone 11 Pro Max)
+  iPhone12,1    (iPhone 12)
+  iPhone13,3    (iPhone 13 Pro)
+  etc.
+
+OPTIONS:
+  --ramdisk PATH      Custom ramdisk path
+  --auto             Auto-detect device
+  --verbose          Show all output
+
+EXAMPLES:
+  $0 iPhone11,8 18.7.10           # Boot ramdisk + jailbreak
+  $0 --ramdisk custom.rd iPhone11,8 18.7
+
+USAGE
+    exit 1
+}
+
+# Check ReRa1n is available
+if ! command -v "$RERAIN_BIN" &> /dev/null; then
+    log_err "ReRa1n binary not found: $RERAIN_BIN"
+    log_err ""
+    log_err "Install ReRa1n:"
+    log_err "  1. Download: https://github.com/Siguza/ReRa1n/releases"
+    log_err "  2. Place in: /usr/local/bin/rerain"
+    log_err "  3. Make executable: chmod +x /usr/local/bin/rerain"
+    exit 1
+fi
+
+# Parse arguments
+DEVICE_MODEL="${1:-}"
+IOS_VERSION="${2:-}"
+RAMDISK_PATH=""
+
+if [ -z "$DEVICE_MODEL" ] || [ -z "$IOS_VERSION" ]; then
+    usage
+fi
+
+log_info "ReRa1n Jailbreak Wrapper"
+log_info "Device: $DEVICE_MODEL"
+log_info "iOS: $IOS_VERSION"
+echo ""
+
+# Find ramdisk
+if [ -z "$RAMDISK_PATH" ]; then
+    RAMDISK_PATH="$("$TOOLKIT_DIR/bin/hackit-ramdisk-manager" find "$IOS_VERSION" "$DEVICE_MODEL")"
+fi
+
+log_ok "Using ramdisk: $(basename "$RAMDISK_PATH")"
+
+# Boot with ReRa1n
+log_info "Starting ReRa1n jailbreak..."
+echo ""
+
+"$RERAIN_BIN" \
+    --device "$DEVICE_MODEL" \
+    --ramdisk "$RAMDISK_PATH" \
+    --exploit \
+    --install-jailbreak \
+    --persistence
+
+echo ""
+log_ok "ReRa1n jailbreak complete!"
+log_ok "Device is now jailbroken"
+log_ok "SSH access: ssh root@device.local (password: alpine)"
+

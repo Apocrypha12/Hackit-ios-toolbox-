@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Real-time Monitoring & Dashboard - Progress tracking, resource monitoring"""
+
+import os, sys, json, subprocess, time, argparse, threading
+from pathlib import Path
+from typing import Optional, Dict, List
+from dataclasses import dataclass
+from datetime import datetime
+from collections import deque
+
+@dataclass
+class MetricSnapshot:
+    timestamp: float
+    cpu_percent: float
+    memory_mb: float
+    bandwidth_mbps: float
+    operations: int
+
+class Monitor:
+    def __init__(self, devices: List[str], history_size: int = 100):
+        self.devices = devices
+        self.metrics = {dev: deque(maxlen=history_size) for dev in devices}
+        self.operations = {}
+        self.log_file = Path(f"{os.path.expanduser('~')}/.hackit/monitor.log")
+        
+    def log(self, msg):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(self.log_file, 'a') as f:
+            f.write(f"[{ts}] {msg}\n")
+    
+    def collect_metrics(self, device: str):
+        """Collect real-time metrics from device"""
+        try:
+            cpu = subprocess.run(
+                ["ssh", device, "top -l 1 | grep 'CPU usage' | awk '{print $3}'"],
+                capture_output=True, text=True, timeout=5
+            ).stdout.strip()
+            
+            mem = subprocess.run(
+                ["ssh", device, "free | grep Mem | awk '{print int($3/1024)}'"],
+                capture_output=True, text=True, timeout=5
+            ).stdout.strip()
+            
+            snapshot = MetricSnapshot(
+                timestamp=time.time(),
+                cpu_percent=float(cpu.rstrip('%') or 0),
+                memory_mb=float(mem or 0),
+                bandwidth_mbps=0,
+                operations=len([op for op in self.operations.values() if op.get('device') == device])
+            )
+            
+            self.metrics[device].append(snapshot)
+            return snapshot
+        except Exception as e:
+            self.log(f"Metrics collection failed for {device}: {e}")
+            return None
+    
+    def start_operation(self, op_id: str, device: str, operation: str):
+        self.operations[op_id] = {"device": device, "operation": operation, "started": time.time(), "status": "in_progress"}
+        self.log(f"Operation started: {op_id} on {device}")
+    
+    def update_operation(self, op_id: str, progress: int, status: str = "in_progress"):
+        if op_id in self.operations:
+            self.operations[op_id]["progress"] = progress
+            self.operations[op_id]["status"] = status
+            self.operations[op_id]["updated"] = time.time()
+    
+    def end_operation(self, op_id: str, status: str = "completed"):
+        if op_id in self.operations:
+            self.operations[op_id]["status"] = status
+            self.operations[op_id]["completed"] = time.time()
+    
+    def get_device_status(self, device: str) -> Dict:
+        if not self.metrics[device]:
+            return {"status": "no_data"}
+        latest = self.metrics[device][-1]
+        return {"device": device, "timestamp": latest.timestamp, "cpu_percent": latest.cpu_percent, "memory_mb": latest.memory_mb, "operations": latest.operations, "status": "ok" if latest.cpu_percent < 80 else "warning"}
+    
+    def print_dashboard(self):
+        print("\033[2J\033[H")
+        print("╔" + "═"*78 + "╗")
+        print("║" + " "*20 + "iOS Device Monitoring Dashboard" + " "*28 + "║")
+        print("╠" + "═"*78 + "╣")
+        
+        print("║ Device Status:")
+        for device in self.devices:
+            status = self.get_device_status(device)
+            if status.get("status") == "no_data":
+                print(f"║  {device:30} [No Data]")
+            else:
+                cpu = status.get("cpu_percent", 0)
+                mem = status.get("memory_mb", 0)
+                ops = status.get("operations", 0)
+                indicator = "OK" if cpu < 50 else "WARN" if cpu < 80 else "CRITICAL"
+                print(f"║  {device:30} CPU:{cpu:5.1f}% RAM:{mem:6.0f}MB OPS:{ops:2d} [{indicator}]")
+        
+        print("║")
+        print("║ Active Operations:")
+        for op_id, op in list(self.operations.items())[:5]:
+            elapsed = time.time() - op.get("started", time.time())
+            progress = op.get("progress", 0)
+            print(f"║  {op_id:20} {op['operation']:15} {progress:3d}% [{elapsed:6.0f}s]")
+        
+        print("║")
+        print("╚" + "═"*78 + "╝")
+        print(f"\nLast update: {datetime.now().strftime('%H:%M:%S')}")
+    
+    def get_report(self) -> Dict:
+        report = {"timestamp": time.time(), "devices": {}, "operations": self.operations}
+        for device in self.devices:
+            if self.metrics[device]:
+                latest = self.metrics[device][-1]
+                avg_cpu = sum(m.cpu_percent for m in self.metrics[device]) / len(self.metrics[device])
+                avg_mem = sum(m.memory_mb for m in self.metrics[device]) / len(self.metrics[device])
+                report["devices"][device] = {"current": {"cpu": latest.cpu_percent, "memory": latest.memory_mb}, "average": {"cpu": avg_cpu, "memory": avg_mem}, "metrics_count": len(self.metrics[device])}
+        return report
+
+def main():
+    parser = argparse.ArgumentParser(description="Real-time Device Monitoring")
+    parser.add_argument("--devices", nargs="+", required=True)
+    parser.add_argument("--interval", type=int, default=5)
+    parser.add_argument("--duration", type=int)
+    parser.add_argument("--report", action="store_true")
+    
+    args = parser.parse_args()
+    monitor = Monitor(args.devices)
+    
+    def collect():
+        end_time = time.time() + args.duration if args.duration else float('inf')
+        while time.time() < end_time:
+            for device in args.devices:
+                monitor.collect_metrics(device)
+            time.sleep(args.interval)
+    
+    thread = threading.Thread(target=collect, daemon=True)
+    thread.start()
+    
+    if args.report:
+        time.sleep(10)
+        print(json.dumps(monitor.get_report(), indent=2))
+    else:
+        try:
+            while True:
+                monitor.print_dashboard()
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            print("\nMonitoring stopped")
+
+if __name__ == "__main__":
+    main()

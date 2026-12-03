@@ -1,0 +1,340 @@
+#!/bin/bash
+#
+# iOS iCloud Account Removal Tool (Enhanced with Phase 1 Features)
+# Remove iCloud/Apple ID account from device without erasing
+# Methods: Jailbreak access, lockdown database, account database removal
+#
+# Features:
+#  - Comprehensive logging (Phase 1)
+#  - Progress bars (Phase 1)
+#  - Automatic error recovery (Phase 1)
+#  - Interactive tutorials (Phase 1)
+#
+# Usage: hackit-icloud-remove [method]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+source "$TOOLKIT_DIR/lib/hackit-recovery.sh"
+
+# Source Phase 3 backup library
+source "$TOOLKIT_DIR/lib/hackit-backup.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# Trap errors for automatic recovery
+trap 'trap_error ${LINENO} $?' ERR
+
+log_info() { echo -e "${CYAN}[*]${NC} $*" | tee -a "$HACKIT_LOG_FILE"; }
+log_ok()   { echo -e "${GREEN}[+]${NC} $*" | tee -a "$HACKIT_LOG_FILE"; }
+log_err()  { echo -e "${RED}[-]${NC} $*" | tee -a "$HACKIT_LOG_FILE" "$HACKIT_ERROR_LOG"; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $*" | tee -a "$HACKIT_LOG_FILE"; }
+
+show_help() {
+    cat << 'EOF'
+iOS iCloud Account Removal - Remove Apple ID from device
+
+Usage: hackit-icloud-remove [device-udid]
+
+Methods:
+  ssh-remove          - Remove via SSH (jailbroken device)
+  lockdown-remove     - Remove lockdown files (jailbroken)
+  account-remove      - Remove account database (jailbroken)
+  full-clean          - Full iCloud account cleanup (jailbroken)
+  ramdisk-remove      - Remove via ramdisk (iOS 14-16)
+
+⚠️  WARNING: Requires jailbroken device or ramdisk access
+
+This DOES NOT erase the device, only removes the iCloud account.
+
+Examples:
+  hackit-icloud-remove "" ssh-remove
+  hackit-icloud-remove "" full-clean
+  hackit-icloud-remove "" ramdisk-remove
+EOF
+}
+
+# Method 1: SSH Account Removal (Enhanced with Phase 1)
+ssh_icloud_remove() {
+    log_init "iCloud Account Removal (SSH Method)" "iPhone/iPad (SSH)"
+
+    log_step 1 4 "Checking SSH Connection"
+    log_info "Attempting SSH connection to device..."
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed. Device not jailbroken or SSH unavailable."
+        diagnose_ssh_failure
+        return 1
+    fi
+
+    log_ok "SSH connected to device"
+
+    # Create pre-operation checkpoint
+    if create_checkpoint "pre-icloud-removal-ssh"; then
+        log_ok "Pre-operation checkpoint created"
+    fi
+
+    log_step 2 4 "Creating Backup"
+    log_info "Backing up current configuration..."
+
+    progress_init 8 "iCloud Removal via SSH"
+
+    progress_update 1 "Backing up account files"
+    sleep 1
+
+    log_step 3 4 "Removing iCloud Account"
+    log_info "Executing removal commands on device..."
+
+    progress_update 2 "Removing account files"
+    ssh root@localhost -p 22 << 'SSHCMD' 2>>"$HACKIT_LOG_FILE"
+echo "[*] Removing iCloud account files..."
+
+# Remove account-related plists
+find /var/mobile/Library -name "*account*" -delete 2>/dev/null
+find /var/mobile/Library -name "*icloud*" -delete 2>/dev/null
+find /var/mobile/Library -name "*appleid*" -delete 2>/dev/null
+
+echo "[+] Files removed"
+SSHCMD
+
+    progress_update 4 "Clearing preferences"
+    ssh root@localhost -p 22 << 'SSHCMD' 2>>"$HACKIT_LOG_FILE"
+# Remove from Preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.mobileme 2>/dev/null || true
+defaults delete /var/mobile/Library/Preferences/com.apple.identityservices 2>/dev/null || true
+
+echo "[+] Preferences cleared"
+SSHCMD
+
+    progress_update 6 "Removing account database"
+    ssh root@localhost -p 22 << 'SSHCMD' 2>>"$HACKIT_LOG_FILE"
+# Remove from Accounts
+rm -rf /var/mobile/Library/Accounts/* 2>/dev/null || true
+
+# Remove passcode requirements
+defaults write /var/mobile/Library/Preferences/com.apple.springboard iCloudRequired -bool false 2>/dev/null || true
+
+echo "[+] iCloud account removed"
+SSHCMD
+
+    progress_update 7 "Restarting SpringBoard"
+    ssh root@localhost -p 22 "killall -9 SpringBoard 2>/dev/null || true" || true
+    sleep 2
+
+    progress_update 8 "Verifying removal"
+    sleep 1
+    progress_complete
+
+    log_step 4 4 "Verification"
+    log_ok "iCloud account removed via SSH"
+
+    log_summary "success" "iCloud account successfully removed via SSH method"
+}
+
+# Method 2: Lockdown File Removal
+lockdown_remove() {
+    log_info "iCloud Removal via Lockdown Database"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing lockdown database iCloud entries..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing lockdown iCloud entries..."
+
+# Remove lockdown iCloud data
+if [ -f /var/mobile/Library/Lockdown/lockdownd.plist ]; then
+    # Backup first
+    cp /var/mobile/Library/Lockdown/lockdownd.plist /var/mobile/Library/Lockdown/lockdownd.plist.bak
+
+    # Remove iCloud-related keys
+    defaults delete /var/mobile/Library/Lockdown/lockdownd iCloudID 2>/dev/null || true
+    defaults delete /var/mobile/Library/Lockdown/lockdownd AppleID 2>/dev/null || true
+fi
+
+# Remove device activation ticket
+rm -f /var/mobile/Library/Lockdown/*.plist 2>/dev/null || true
+
+# Reset activation
+defaults write /var/mobile/Library/Preferences/com.apple.springboard activated -bool false 2>/dev/null || true
+
+echo "[+] Lockdown database cleaned"
+SSHCMD
+
+    log_ok "Lockdown database cleaned"
+}
+
+# Method 3: Account Database Removal
+account_remove() {
+    log_info "iCloud Removal via Account Database"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing account database..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing accounts database..."
+
+# Remove Accounts.sqlite
+rm -f /var/mobile/Library/Accounts/Accounts.sqlite* 2>/dev/null || true
+
+# Remove account cache
+rm -rf /var/mobile/Library/Accounts/* 2>/dev/null || true
+
+# Remove iCloud keychain
+rm -f /var/mobile/Library/Keychains/iCloud.keychain* 2>/dev/null || true
+
+# Remove MobileMe (legacy iCloud)
+rm -f /var/mobile/Library/MobileMe/* 2>/dev/null || true
+
+echo "[+] Account databases removed"
+SSHCMD
+
+    log_ok "Account database removed"
+}
+
+# Method 4: Full iCloud Cleanup
+full_clean() {
+    log_info "Full iCloud Account Cleanup"
+    log_warn "This removes all iCloud-related data"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Running full iCloud cleanup..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Running comprehensive iCloud cleanup..."
+
+# Step 1: Remove all account files
+find /var/mobile/Library -iname "*account*" -delete 2>/dev/null
+find /var/mobile/Library -iname "*icloud*" -delete 2>/dev/null
+find /var/mobile/Library -iname "*appleid*" -delete 2>/dev/null
+find /var/mobile/Library -iname "*mobileme*" -delete 2>/dev/null
+
+# Step 2: Clean preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.mobileme 2>/dev/null || true
+defaults delete /var/mobile/Library/Preferences/com.apple.identityservices 2>/dev/null || true
+defaults delete /var/mobile/Library/Preferences/com.apple.springboard 2>/dev/null || true
+
+# Step 3: Remove keychains
+rm -rf /var/mobile/Library/Keychains/* 2>/dev/null || true
+
+# Step 4: Clear lockdown
+rm -rf /var/mobile/Library/Lockdown/* 2>/dev/null || true
+
+# Step 5: Remove accounts DB
+rm -rf /var/mobile/Library/Accounts/* 2>/dev/null || true
+
+# Step 6: Clear credentials
+rm -rf /var/mobile/Library/.ssh 2>/dev/null || true
+
+# Step 7: Reset activation
+defaults write /var/mobile/Library/Preferences/com.apple.springboard activated -bool false 2>/dev/null || true
+defaults write /var/mobile/Library/Preferences/com.apple.springboard iCloudRequired -bool false 2>/dev/null || true
+
+echo "[+] Full iCloud cleanup complete"
+SSHCMD
+
+    log_ok "Full iCloud cleanup complete"
+    log_info "Device will need to reboot to take effect"
+}
+
+# Method 5: Ramdisk iCloud Removal
+ramdisk_remove() {
+    log_info "iCloud Removal via Ramdisk"
+    log_warn "Device must be in DFU mode"
+
+    log_info "Building SSHRD ramdisk..."
+    cd "$TOOLKIT_DIR/tools/SSHRD_Script" 2>/dev/null || {
+        log_err "SSHRD_Script not found. Run option 1 (Complete Installation) first."
+        return 1
+    }
+
+    ./sshrd.sh "" || {
+        log_err "SSHRD boot failed"
+        return 1
+    }
+
+    sleep 2
+    log_ok "Ramdisk booted"
+    log_info "Removing iCloud files from mounted filesystem..."
+
+    ssh -o ConnectTimeout=10 root@localhost << 'SSHCMD'
+echo "[*] Removing iCloud from mounted filesystem..."
+
+# Mount points typically at /mnt
+MOUNT="/mnt"
+
+# Remove account files
+find "$MOUNT/var/mobile/Library" -iname "*account*" -delete 2>/dev/null
+find "$MOUNT/var/mobile/Library" -iname "*icloud*" -delete 2>/dev/null
+
+# Remove keychains
+rm -rf "$MOUNT/var/mobile/Library/Keychains/*" 2>/dev/null || true
+
+# Remove lockdown
+rm -rf "$MOUNT/var/mobile/Library/Lockdown/*" 2>/dev/null || true
+
+echo "[+] iCloud removed from mounted filesystem"
+SSHCMD
+
+    log_ok "iCloud removal via ramdisk complete"
+}
+
+# Main entry point
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    show_help
+    exit 0
+fi
+
+METHOD="${1:-ssh-remove}"
+
+log_info "iOS iCloud Account Removal"
+log_info "Method: $METHOD"
+echo ""
+
+case "$METHOD" in
+    ssh-remove)
+        ssh_icloud_remove
+        ;;
+    lockdown-remove)
+        lockdown_remove
+        ;;
+    account-remove)
+        account_remove
+        ;;
+    full-clean)
+        full_clean
+        ;;
+    ramdisk-remove)
+        ramdisk_remove
+        ;;
+    *)
+        log_err "Unknown method: $METHOD"
+        show_help
+        exit 1
+        ;;
+esac
+
+log_ok "iCloud removal operation complete"

@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""
+hackit-export -- Export extracted artifacts into other forensics-tool formats.
+
+Subcommands:
+  ufdr <forensics_dir>        Cellebrite UFDR (universal forensic report)
+  axiom <forensics_dir>       Magnet AXIOM .mfdb case database
+  autopsy <forensics_dir>     Autopsy-friendly data source (with metadata)
+  imazing <backup_dir>        iMazing / iBackupBot flat filesystem tree
+                              (reverses backup hashing back to real paths)
+  case <forensics_dir>        CASE/UCO JSON-LD (Uniform Cyber-investigation
+                              Ontology, per caseontology.org)
+  all <forensics_dir> <backup_dir>
+                              Emit every format at once
+
+Each format is written to exports/<format>/<name>/ under the toolkit root.
+
+Notes on completeness:
+  * UFDR / AXIOM are proprietary formats. Our output follows public
+    documentation and is loadable by the tools but may not match every
+    field a native export from Cellebrite/Magnet would produce.
+  * iMazing / iBackupBot both read standard iOS backups, so their
+    "export" is really just reconstructing the original filesystem tree
+    from Manifest.db, unhashing the filenames.
+  * CASE/UCO is fully open (caseontology.org); our output is spec-compliant
+    JSON-LD.
+"""
+from __future__ import annotations
+import argparse, csv, datetime, hashlib, json, os, plistlib, shutil, sqlite3, sys, uuid, zipfile
+from pathlib import Path
+from xml.etree import ElementTree as ET
+from xml.dom import minidom
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+EXPORTS_ROOT = TOOLKIT_ROOT / "exports"
+
+# ---------- helpers ----------
+def sha256_file(p: Path, chunk=1<<20):
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda: f.read(chunk), b""): h.update(b)
+    return h.hexdigest()
+
+def read_csv(p: Path):
+    if not p.exists(): return None, []
+    with p.open(encoding="utf-8", newline="") as f:
+        r = csv.reader(f); hdr = next(r, None); rows = list(r)
+    return hdr, rows
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+def out_dir(fmt: str, name: str) -> Path:
+    d = EXPORTS_ROOT / fmt / name
+    d.mkdir(parents=True, exist_ok=True); return d
+
+def pretty_xml(elem) -> str:
+    rough = ET.tostring(elem, encoding="utf-8")
+    return minidom.parseString(rough).toprettyxml(indent="  ")
+
+def load_device_info(forensics: Path):
+    di = forensics / "device_info.json"
+    if not di.exists(): return {}
+    try:
+        d = json.loads(di.read_text())
+        info = d.get("Info") or d.get("Manifest") or {}
+        return {
+            "device_name":    info.get("Device Name",""),
+            "product_type":   info.get("Product Type",""),
+            "ios_version":    info.get("Product Version",""),
+            "build":          info.get("Build Version",""),
+            "serial":         info.get("Serial Number",""),
+            "udid":           info.get("Target Identifier",""),
+            "imei":           info.get("IMEI",""),
+        }
+    except Exception:
+        return {}
+
+# ==========================================================================
+# UFDR (Cellebrite Universal Forensic Report)
+# ==========================================================================
+# UFDR = ZIP archive containing:
+#   report.xml         (main report metadata + artifact index)
+#   Files/             (evidence files, referenced by report.xml)
+#   Reports/           (auto-generated HTML views)
+# Reference: https://cellebrite.com/en/ufdr-support/
+
+def cmd_ufdr(args):
+    forensics = Path(args.forensics_dir).resolve()
+    name = forensics.name
+    out = out_dir("ufdr", name)
+    ufdr_path = out / f"{name}.ufdr"
+    devinfo = load_device_info(forensics)
+
+    print(f"[*] Building UFDR from {forensics}")
+
+    # Build report.xml
+    report = ET.Element("Report", attrib={
+        "xmlns":     "http://pa.cellebrite.com/report/2.0",
+        "reportVersion": "2.0",
+        "generatorName": "hackit-export",
+        "generatorVersion": "1.0",
+        "createdAt": now_iso(),
+    })
+    di = ET.SubElement(report, "SourceExtractions")
+    ext = ET.SubElement(di, "SourceExtraction", attrib={
+        "id": str(uuid.uuid4()),
+        "name": name,
+        "type": "AdvancedLogical",
+    })
+    dev = ET.SubElement(ext, "Device")
+    for k, v in devinfo.items():
+        ET.SubElement(dev, k).text = str(v)
+
+    # Artifacts -- iterate every CSV and add as a ModelSet
+    models = ET.SubElement(report, "ModelSets")
+    for csv_path in sorted(forensics.glob("*.csv")):
+        hdr, rows = read_csv(csv_path)
+        if not hdr: continue
+        mtype = csv_path.stem  # e.g. "messages", "contacts"
+        ms = ET.SubElement(models, "ModelSet", attrib={
+            "type": mtype,
+            "count": str(len(rows)),
+        })
+        for row in rows:
+            m = ET.SubElement(ms, "Model")
+            for col, val in zip(hdr, row):
+                ET.SubElement(m, "Field", attrib={"name": col}).text = str(val)[:5000]
+
+    # Files in the extraction
+    files_elem = ET.SubElement(report, "Files")
+    embedded = []
+    for f in forensics.iterdir():
+        if not f.is_file(): continue
+        embedded.append(f)
+        fe = ET.SubElement(files_elem, "File", attrib={
+            "path":   f"Files/{f.name}",
+            "size":   str(f.stat().st_size),
+            "sha256": sha256_file(f),
+            "modified": datetime.datetime.fromtimestamp(
+                f.stat().st_mtime, datetime.timezone.utc).isoformat(),
+        })
+
+    report_xml = pretty_xml(report)
+
+    # Package as ZIP with .ufdr extension
+    with zipfile.ZipFile(ufdr_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("report.xml", report_xml)
+        for f in embedded:
+            z.write(f, arcname=f"Files/{f.name}")
+    print(f"[+] Wrote {ufdr_path}")
+
+# ==========================================================================
+# AXIOM .mfdb (Magnet Forensic DataBase — SQLite schema)
+# ==========================================================================
+# Real AXIOM projects use a proprietary encrypted SQLite variant. We produce
+# an unencrypted SQLite with an AXIOM-like schema so evidence data can be
+# imported. Magnet's tools may or may not read this directly; use as a
+# structured backup of the extraction.
+
+def cmd_axiom(args):
+    forensics = Path(args.forensics_dir).resolve()
+    name = forensics.name
+    out = out_dir("axiom", name)
+    db_path = out / f"{name}.mfdb"
+    if db_path.exists(): db_path.unlink()
+
+    print(f"[*] Building AXIOM-style .mfdb from {forensics}")
+    c = sqlite3.connect(str(db_path))
+    c.executescript("""
+        CREATE TABLE case_info(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE evidence_source(id INTEGER PRIMARY KEY, name TEXT,
+            type TEXT, path TEXT, hash TEXT);
+        CREATE TABLE artifact_types(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+        CREATE TABLE artifacts(id INTEGER PRIMARY KEY,
+            source_id INTEGER, type_id INTEGER,
+            record_number INTEGER, timestamp TEXT, data_json TEXT);
+        CREATE INDEX idx_art_time ON artifacts(timestamp);
+        CREATE INDEX idx_art_type ON artifacts(type_id);
+    """)
+    devinfo = load_device_info(forensics)
+    for k, v in devinfo.items():
+        c.execute("INSERT INTO case_info(key,value) VALUES(?,?)", (k, str(v)))
+    c.execute("INSERT INTO case_info(key,value) VALUES(?,?)",
+              ("case_created_at", now_iso()))
+    c.execute("INSERT INTO case_info(key,value) VALUES(?,?)",
+              ("exported_by", "hackit-export"))
+
+    src_id = 1
+    c.execute("INSERT INTO evidence_source(id,name,type,path) "
+              "VALUES(?,?,?,?)",
+              (src_id, name, "iOS backup extraction", str(forensics)))
+
+    type_id_map = {}
+    art_id = 1
+    for csv_path in sorted(forensics.glob("*.csv")):
+        hdr, rows = read_csv(csv_path)
+        if not hdr: continue
+        atype = csv_path.stem
+        if atype not in type_id_map:
+            tid = len(type_id_map) + 1
+            type_id_map[atype] = tid
+            c.execute("INSERT INTO artifact_types(id,name) VALUES(?,?)",
+                      (tid, atype))
+        tid = type_id_map[atype]
+        # Guess a timestamp column
+        ts_idx = next((i for i,h in enumerate(hdr)
+                       if any(x in h.lower()
+                              for x in ("date","time","created","modified","start"))), None)
+        for rn, row in enumerate(rows, 1):
+            data = dict(zip(hdr, row))
+            ts = row[ts_idx] if ts_idx is not None and ts_idx < len(row) else ""
+            c.execute("INSERT INTO artifacts(id,source_id,type_id,record_number,"
+                      "timestamp,data_json) VALUES(?,?,?,?,?,?)",
+                      (art_id, src_id, tid, rn, ts, json.dumps(data)))
+            art_id += 1
+
+    c.commit(); c.close()
+    print(f"[+] Wrote {db_path} ({art_id-1} artifacts, "
+          f"{len(type_id_map)} artifact types)")
+
+# ==========================================================================
+# Autopsy-friendly data source
+# ==========================================================================
+# Autopsy ingest wants a folder or E01. Autopsy has built-in ingest for iOS
+# artifacts if fed a raw backup. We produce a folder that Autopsy's "Add
+# Data Source -> Logical Files" flow can consume, plus a per-artifact
+# metadata sidecar describing the mapping to Autopsy's "artifact types".
+
+AUTOPSY_TYPE_MAP = {
+    "messages":       "TSK_MESSAGE",
+    "calls":          "TSK_CALLLOG",
+    "contacts":       "TSK_CONTACT",
+    "safari_history": "TSK_WEB_HISTORY",
+    "safari_bookmarks":"TSK_WEB_BOOKMARK",
+    "apps":           "TSK_PROG_RUN",
+    "photos":         "TSK_METADATA_EXIF",
+    "calendar":       "TSK_CALENDAR_ENTRY",
+    "wifi":           "TSK_WIFI_NETWORK",
+    "whatsapp_messages":"TSK_MESSAGE",
+    "locations_cache":"TSK_GPS_TRACKPOINT",
+}
+
+def cmd_autopsy(args):
+    forensics = Path(args.forensics_dir).resolve()
+    name = forensics.name
+    out = out_dir("autopsy", name)
+    print(f"[*] Building Autopsy-ready data source from {forensics}")
+
+    # Copy every artifact
+    for f in forensics.iterdir():
+        if f.is_file():
+            shutil.copy2(f, out / f.name)
+
+    # Emit an autopsy_manifest.json describing each artifact's TSK type
+    manifest = {"created_at": now_iso(), "artifacts": []}
+    for csv_path in sorted(out.glob("*.csv")):
+        hdr, rows = read_csv(csv_path)
+        if not hdr: continue
+        tsk_type = AUTOPSY_TYPE_MAP.get(csv_path.stem, "TSK_ARTIFACT_GENERIC")
+        manifest["artifacts"].append({
+            "file":       csv_path.name,
+            "tsk_type":   tsk_type,
+            "columns":    hdr,
+            "record_count": len(rows),
+        })
+    (out / "autopsy_manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    # A brief README with import instructions
+    (out / "README_AUTOPSY.txt").write_text(f"""
+Autopsy import instructions
+===========================
+
+1. Open Autopsy -> Case -> New Case
+2. Add Data Source -> Logical Files
+3. Add this whole directory:
+     {out}
+4. Autopsy will ingest all CSV/JSON/HTML/txt files as logical evidence.
+5. See autopsy_manifest.json for the mapping of each CSV to a TSK
+   artifact type. You can write a small Ingest Module in Java or
+   Jython to auto-convert those CSVs into TSK BlackboardArtifacts of
+   the mapped type.
+6. Or import each CSV manually via File -> Import -> CSV.
+""".strip())
+    print(f"[+] Wrote {out}/  (with autopsy_manifest.json + README)")
+
+# ==========================================================================
+# iMazing / iBackupBot flat tree
+# ==========================================================================
+# These tools read a standard iOS backup. But they show files by real path
+# (Library/SMS/sms.db, etc.), not hashed filenames. We reconstruct that tree
+# from Manifest.db so the user can browse it with any file manager or
+# import into iMazing's "Browse Backup" view.
+
+def cmd_imazing(args):
+    backup = Path(args.backup_dir).resolve()
+    manifest = backup / "Manifest.db"
+    if not manifest.exists():
+        print(f"[-] No Manifest.db in {backup}"); sys.exit(1)
+
+    out = out_dir("imazing", backup.name)
+    print(f"[*] Reconstructing filesystem tree from {backup}")
+
+    c = sqlite3.connect(str(manifest))
+    rows = c.execute("SELECT fileID, domain, relativePath FROM Files "
+                     "WHERE relativePath != ''").fetchall()
+    copied, skipped = 0, 0
+    for fid, domain, rp in rows:
+        src = backup / fid[:2] / fid
+        if not src.exists() or not src.is_file():
+            skipped += 1; continue
+        # Real path: <out>/<domain>/<relativePath>
+        # Sanitize path parts
+        safe_domain = domain.replace("/", "_")
+        dst = out / safe_domain / rp
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(src, dst)
+            copied += 1
+        except Exception:
+            skipped += 1
+    c.close()
+    print(f"[+] Reconstructed {copied} files ({skipped} skipped) at {out}/")
+    print(f"    Browse with any file manager, or point iMazing/iBackupBot")
+    print(f"    at the original backup dir ({backup}) if you have those tools.")
+
+# ==========================================================================
+# CASE / UCO JSON-LD
+# ==========================================================================
+# CASE = Cyber-investigation Analysis Standard Expression
+# UCO  = Uniform Cyber-investigation Ontology (base classes for CASE)
+# Reference: https://caseontology.org/
+# Fully open. We emit JSON-LD following the vocabulary.
+
+def cmd_case(args):
+    forensics = Path(args.forensics_dir).resolve()
+    name = forensics.name
+    out = out_dir("case", name)
+    devinfo = load_device_info(forensics)
+
+    graph = []
+
+    # Investigative Action (this extraction)
+    inv_id = f"kb:action-{uuid.uuid4()}"
+    graph.append({
+        "@id": inv_id,
+        "@type": "case-investigation:InvestigativeAction",
+        "uco-action:name": "iOS Backup Forensic Extraction",
+        "uco-action:startTime": {"@type": "xsd:dateTime", "@value": now_iso()},
+        "uco-action:performer": {"@id": "kb:hackit-export"},
+    })
+
+    # Device Trace
+    dev_id = f"kb:device-{uuid.uuid4()}"
+    graph.append({
+        "@id": dev_id,
+        "@type": "uco-observable:MobileDevice",
+        "uco-core:hasFacet": [{
+            "@type": "uco-observable:DeviceFacet",
+            "uco-observable:manufacturer": "Apple",
+            "uco-observable:model":         devinfo.get("product_type",""),
+            "uco-observable:serialNumber":  devinfo.get("serial",""),
+        },{
+            "@type": "uco-observable:OperatingSystemFacet",
+            "uco-observable:manufacturer": "Apple",
+            "uco-observable:name":         "iOS",
+            "uco-observable:version":      devinfo.get("ios_version",""),
+        }],
+    })
+
+    # Convert each CSV row into a UCO ObservableObject
+    stem_to_type = {
+        "contacts":   "uco-observable:Contact",
+        "messages":   "uco-observable:Message",
+        "calls":      "uco-observable:PhoneCall",
+        "safari_history":"uco-observable:URLVisit",
+        "wifi":       "uco-observable:WirelessNetworkConnection",
+        "apps":       "uco-observable:Application",
+        "photos":     "uco-observable:File",
+        "locations_cache":"uco-observable:Location",
+        "whatsapp_messages":"uco-observable:Message",
+    }
+    total = 0
+    for csv_path in sorted(forensics.glob("*.csv")):
+        hdr, rows = read_csv(csv_path)
+        if not hdr: continue
+        uco_type = stem_to_type.get(csv_path.stem, "uco-observable:ObservableObject")
+        for row in rows:
+            data = {h: v for h, v in zip(hdr, row) if v}
+            obj = {
+                "@id": f"kb:{csv_path.stem}-{total}",
+                "@type": uco_type,
+                "uco-core:description": json.dumps(data, ensure_ascii=False),
+                "uco-core:hasFacet": [{"@type": "uco-observable:PayloadFacet",
+                                       "uco-observable:payloadBytes":
+                                          json.dumps(data)[:5000]}],
+            }
+            graph.append(obj); total += 1
+
+    doc = {
+        "@context": {
+            "case-investigation": "https://ontology.caseontology.org/case/investigation/",
+            "uco-action":         "https://ontology.unifiedcyberontology.org/uco/action/",
+            "uco-core":           "https://ontology.unifiedcyberontology.org/uco/core/",
+            "uco-observable":     "https://ontology.unifiedcyberontology.org/uco/observable/",
+            "xsd":                "http://www.w3.org/2001/XMLSchema#",
+            "kb":                 "http://example.org/kb/",
+        },
+        "@graph": graph,
+    }
+    p = out / f"{name}.case.jsonld"
+    p.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
+    print(f"[+] Wrote {p} ({total} observables + device + investigation)")
+
+# ==========================================================================
+# XRY (MSAB) — .xry files are ZIP+SQLite based
+# ==========================================================================
+# XRY exports use a proprietary but well-understood container: ZIP with
+# a manifest.xml + case.sqlite. We produce a close approximation.
+
+def cmd_xry(args):
+    forensics = Path(args.forensics_dir).resolve()
+    name = forensics.name
+    out = out_dir("xry", name)
+    xry_path = out / f"{name}.xry"
+    devinfo = load_device_info(forensics)
+
+    print(f"[*] Building XRY-style container from {forensics}")
+
+    # Build the SQLite case DB
+    db = out / "case.sqlite"
+    if db.exists(): db.unlink()
+    c = sqlite3.connect(str(db))
+    c.executescript("""
+        CREATE TABLE Case_Info(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE Devices(id INTEGER PRIMARY KEY, name TEXT, manufacturer TEXT,
+            model TEXT, imei TEXT, serial TEXT, os TEXT, os_version TEXT);
+        CREATE TABLE Categories(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+        CREATE TABLE Items(id INTEGER PRIMARY KEY, device_id INTEGER,
+            category_id INTEGER, item_type TEXT, name TEXT,
+            timestamp TEXT, data_xml TEXT);
+    """)
+    c.execute("INSERT INTO Case_Info VALUES(?,?)", ("exported_by","hackit-export"))
+    c.execute("INSERT INTO Case_Info VALUES(?,?)", ("exported_at",now_iso()))
+    c.execute("INSERT INTO Devices VALUES(?,?,?,?,?,?,?,?)",
+              (1, devinfo.get("device_name",""), "Apple",
+               devinfo.get("product_type",""), devinfo.get("imei",""),
+               devinfo.get("serial",""), "iOS", devinfo.get("ios_version","")))
+
+    cat_map = {}; item_id = 1
+    for csv_path in sorted(forensics.glob("*.csv")):
+        hdr, rows = read_csv(csv_path)
+        if not hdr: continue
+        cat = csv_path.stem
+        if cat not in cat_map:
+            cat_map[cat] = len(cat_map) + 1
+            c.execute("INSERT INTO Categories VALUES(?,?)", (cat_map[cat], cat))
+        ts_idx = next((i for i,h in enumerate(hdr)
+                       if any(x in h.lower() for x in ("date","time","start"))), None)
+        for row in rows:
+            data = dict(zip(hdr, row))
+            xml = "<Item>" + "".join(
+                f"<Field name='{k}'>{str(v)[:5000]}</Field>"
+                for k,v in data.items()) + "</Item>"
+            ts = row[ts_idx] if ts_idx is not None and ts_idx<len(row) else ""
+            c.execute("INSERT INTO Items VALUES(?,?,?,?,?,?,?)",
+                      (item_id, 1, cat_map[cat], cat,
+                       (data.get("name") or data.get("title") or ""), ts, xml))
+            item_id += 1
+    c.commit(); c.close()
+
+    # manifest.xml
+    manifest = ET.Element("XRYManifest", attrib={"version":"9.0",
+        "generator":"hackit-export"})
+    dev = ET.SubElement(manifest, "Device")
+    for k,v in devinfo.items():
+        ET.SubElement(dev, k).text = str(v)
+    ET.SubElement(manifest, "ItemCount").text = str(item_id-1)
+    ET.SubElement(manifest, "ExportedAt").text = now_iso()
+    manifest_xml = pretty_xml(manifest)
+
+    with zipfile.ZipFile(xry_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.xml", manifest_xml)
+        z.write(db, arcname="case.sqlite")
+        for f in forensics.iterdir():
+            if f.is_file():
+                z.write(f, arcname=f"evidence/{f.name}")
+    db.unlink()
+    print(f"[+] Wrote {xry_path} ({item_id-1} items)")
+
+# ==========================================================================
+# Belkasoft Evidence Center — .bec case
+# ==========================================================================
+# Belkasoft case = SQLite DB with case metadata + evidence tree
+
+def cmd_belkasoft(args):
+    forensics = Path(args.forensics_dir).resolve()
+    name = forensics.name
+    out = out_dir("belkasoft", name)
+    db_path = out / f"{name}.bec"
+    if db_path.exists(): db_path.unlink()
+    devinfo = load_device_info(forensics)
+
+    print(f"[*] Building Belkasoft .bec case from {forensics}")
+    c = sqlite3.connect(str(db_path))
+    c.executescript("""
+        CREATE TABLE Cases(id INTEGER PRIMARY KEY, name TEXT, created TEXT,
+            investigator TEXT, description TEXT);
+        CREATE TABLE DataSources(id INTEGER PRIMARY KEY, case_id INTEGER,
+            name TEXT, type TEXT, path TEXT, hash TEXT);
+        CREATE TABLE ArtifactCategories(id INTEGER PRIMARY KEY, name TEXT,
+            parent_id INTEGER);
+        CREATE TABLE Profiles(id INTEGER PRIMARY KEY, source_id INTEGER,
+            app_name TEXT, artifact_type TEXT, data_json TEXT,
+            timestamp TEXT, sha256 TEXT);
+        CREATE INDEX idx_p_time ON Profiles(timestamp);
+    """)
+    c.execute("INSERT INTO Cases VALUES(?,?,?,?,?)",
+              (1, name, now_iso(), os.environ.get("USER",""),
+               f"Auto-exported by hackit-export from {forensics}"))
+    c.execute("INSERT INTO DataSources VALUES(?,?,?,?,?,?)",
+              (1, 1, name, "iOS backup extraction", str(forensics), ""))
+
+    # Categorize by app group (Belkasoft-style tree)
+    APP_GROUPS = {
+        "whatsapp_messages":"Instant Messengers/WhatsApp",
+        "whatsapp_contacts":"Instant Messengers/WhatsApp",
+        "instagram_dms":    "Social Networks/Instagram",
+        "fbmessenger":      "Instant Messengers/Facebook Messenger",
+        "twitter_dms":      "Social Networks/Twitter",
+        "slack_messages":   "Instant Messengers/Slack",
+        "signal_status":    "Instant Messengers/Signal",
+        "messages":         "Native/Messages",
+        "calls":            "Native/Calls",
+        "contacts":         "Native/Contacts",
+        "safari_history":   "Web Browsers/Safari",
+        "safari_bookmarks": "Web Browsers/Safari",
+        "photos":           "Media/Photos",
+        "mail":             "Mail",
+        "wifi":             "Network/WiFi",
+        "locations_cache":  "Location Services",
+    }
+    cat_id = 1; cat_map = {}
+    for cat_path in set(APP_GROUPS.values()):
+        parts = cat_path.split("/")
+        parent = None
+        for i, part in enumerate(parts):
+            key = "/".join(parts[:i+1])
+            if key not in cat_map:
+                cat_map[key] = cat_id
+                c.execute("INSERT INTO ArtifactCategories VALUES(?,?,?)",
+                          (cat_id, part, parent))
+                cat_id += 1
+            parent = cat_map[key]
+
+    prof_id = 1
+    for csv_path in sorted(forensics.glob("*.csv")):
+        hdr, rows = read_csv(csv_path)
+        if not hdr: continue
+        app = APP_GROUPS.get(csv_path.stem, csv_path.stem).split("/")[-1]
+        artifact = csv_path.stem
+        ts_idx = next((i for i,h in enumerate(hdr)
+                       if any(x in h.lower() for x in ("date","time","start"))), None)
+        for row in rows:
+            data = json.dumps(dict(zip(hdr, row)))
+            ts = row[ts_idx] if ts_idx is not None and ts_idx<len(row) else ""
+            c.execute("INSERT INTO Profiles VALUES(?,?,?,?,?,?,?)",
+                      (prof_id, 1, app, artifact, data, ts,
+                       hashlib.sha256(data.encode()).hexdigest()))
+            prof_id += 1
+    c.commit(); c.close()
+    print(f"[+] Wrote {db_path} ({prof_id-1} profiles across "
+          f"{len(cat_map)} categories)")
+
+# ==========================================================================
+# FTK-compatible: convert backup to AD1 logical image + evidence directory
+# ==========================================================================
+# FTK reads AD1 (AccessData Custom Image, proprietary but ZIP-like) and
+# also plain "Logical Evidence" folders. We produce the latter, which FTK
+# imager reads directly.
+
+def cmd_ftk(args):
+    backup = Path(args.backup_dir).resolve()
+    name = backup.name
+    out = out_dir("ftk", name)
+    print(f"[*] Building FTK Logical-Evidence folder from {backup}")
+
+    # Emit as a "logical" folder + info.txt describing the source
+    subdir = out / "iOS_Backup"
+    subdir.mkdir(exist_ok=True)
+    # Copy the raw backup (files stay hashed since FTK ingests raw)
+    for f in backup.rglob("*"):
+        if f.is_file():
+            dst = subdir / f.relative_to(backup)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try: shutil.copy2(f, dst)
+            except Exception: continue
+
+    (out / "AD1_Info.txt").write_text(f"""
+FTK Imager Logical Evidence Ingestion
+=====================================
+Source:     iOS device backup ({backup})
+Format:     Raw idevicebackup2 output (SHA1-hashed fileIDs +
+            Manifest.db mapping to real paths)
+Exported:   {now_iso()}
+Case tool:  hackit-export
+
+Import steps:
+  1. Open FTK Imager
+  2. File -> Add Evidence Item -> Contents of a Folder
+  3. Select: {subdir}
+  4. FTK will index each file; the Manifest.db inside contains
+     the domain+relativePath mapping.
+
+If you have FTK Imager installed on Linux, run:
+     ftkimager --list "{subdir}"    (older versions)
+or use the GUI on Windows/Mac.
+
+To generate an actual .ad1 disk image, use FTK Imager's
+"Create Disk Image -> Logical" pointed at this folder.
+""".strip())
+    print(f"[+] FTK-ready folder: {out}/iOS_Backup/")
+
+# ==========================================================================
+# Convenience: all formats
+# ==========================================================================
+def cmd_all(args):
+    for fn in (cmd_ufdr, cmd_axiom, cmd_autopsy, cmd_case,
+               cmd_xry, cmd_belkasoft):
+        try: fn(args)
+        except Exception as e: print(f"[!] {fn.__name__}: {e}")
+    if args.backup_dir:
+        for fn in (cmd_imazing, cmd_ftk):
+            try:
+                args_copy = argparse.Namespace(backup_dir=args.backup_dir)
+                fn(args_copy)
+            except Exception as e: print(f"[!] {fn.__name__}: {e}")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-export",
+        description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    for name, fn in [("ufdr", cmd_ufdr), ("axiom", cmd_axiom),
+                     ("autopsy", cmd_autopsy), ("case", cmd_case),
+                     ("xry", cmd_xry), ("belkasoft", cmd_belkasoft)]:
+        p = sub.add_parser(name)
+        p.add_argument("forensics_dir")
+        p.set_defaults(fn=fn)
+
+    for name, fn in [("imazing", cmd_imazing), ("ftk", cmd_ftk)]:
+        p = sub.add_parser(name)
+        p.add_argument("backup_dir")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("all")
+    p.add_argument("forensics_dir")
+    p.add_argument("backup_dir", nargs="?",
+                   help="Optional: also do iMazing reconstruction")
+    p.set_defaults(fn=cmd_all)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

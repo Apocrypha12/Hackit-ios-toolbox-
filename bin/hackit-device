@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""
+hackit-device -- Device reference, lookup, and vulnerability database.
+
+Unified device information system with:
+  - Device identification (product type, marketing name, chip, variants)
+  - Chip specifications (cores, memory, checkm8 vulnerability)
+  - Vulnerability mapping (CVEs per device/iOS combo)
+  - Compatible jailbreaks/bypasses per device
+  - Device-specific quirks and workarounds
+
+This tool bridges device diagnostics (from WinHKI archives) with the toolkit's
+device database and provides lookup/reference functionality.
+
+Subcommands:
+  list       List all known devices with filter options
+  info       Show detailed info for a device
+  search     Search devices by name/chip/product-type
+  vulns      Show vulnerabilities for a device
+  compatible Show compatible jailbreaks/bypasses
+  import     Import device diagnostics (once extracted from WinHKI)
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Dict, List
+
+TOOLKIT_ROOT = Path(__file__).parent.parent
+DB_DIR = TOOLKIT_ROOT / "data" / "devices"
+DEVICE_DB = DB_DIR / "devices.json"
+CHIP_DB = DB_DIR / "chips.json"
+VULNS_DB = DB_DIR / "vulnerabilities.json"
+USB_PID_DB = DB_DIR / "usb_pids.json"
+
+
+def ensure_db_dir():
+    """Create database directory if it doesn't exist."""
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_or_create_device_db():
+    """Load or create device database."""
+    if DEVICE_DB.exists():
+        return json.loads(DEVICE_DB.read_text())
+
+    # Default device database
+    return {
+        "devices": {
+            "iPhone8,1": {
+                "marketing_name": "iPhone 8",
+                "product_type": "n71ap",
+                "variants": ["n71ap", "n71map"],
+                "chip": "A11",
+                "ios_min": "11.0",
+                "ios_max": "16.7.x",
+                "release_date": "2017-09-22",
+                "device_type": "iPhone",
+            },
+            "iPhone8,2": {
+                "marketing_name": "iPhone 8 Plus",
+                "product_type": "n66ap",
+                "variants": ["n66ap", "n66map"],
+                "chip": "A11",
+                "ios_min": "11.0",
+                "ios_max": "16.7.x",
+                "release_date": "2017-09-22",
+                "device_type": "iPhone",
+            },
+            "iPhone9,1": {
+                "marketing_name": "iPhone X",
+                "product_type": "d10ap",
+                "variants": ["d10ap"],
+                "chip": "A11",
+                "ios_min": "11.0",
+                "ios_max": "16.7.x",
+                "release_date": "2017-11-03",
+                "device_type": "iPhone",
+            },
+            "iPhone9,2": {
+                "marketing_name": "iPhone 8 (GSM)",
+                "product_type": "d11ap",
+                "variants": ["d11ap"],
+                "chip": "A11",
+                "ios_min": "11.0",
+                "ios_max": "16.7.x",
+                "release_date": "2017-09-22",
+                "device_type": "iPhone",
+            },
+            "iPhone9,3": {
+                "marketing_name": "iPhone 8 Plus (GSM)",
+                "product_type": "d101ap",
+                "variants": ["d101ap"],
+                "chip": "A11",
+                "ios_min": "11.0",
+                "ios_max": "16.7.x",
+                "release_date": "2017-09-22",
+                "device_type": "iPhone",
+            },
+            "iPhone9,4": {
+                "marketing_name": "iPhone X (CDMA)",
+                "product_type": "d111ap",
+                "variants": ["d111ap"],
+                "chip": "A11",
+                "ios_min": "11.0",
+                "ios_max": "16.7.x",
+                "release_date": "2017-11-03",
+                "device_type": "iPhone",
+            },
+            "iPhone10,1": {
+                "marketing_name": "iPhone XS",
+                "product_type": "d20ap",
+                "variants": ["d20ap"],
+                "chip": "A12",
+                "ios_min": "12.0",
+                "ios_max": "18.x",
+                "release_date": "2018-09-21",
+                "device_type": "iPhone",
+            },
+            "iPhone10,2": {
+                "marketing_name": "iPhone XR",
+                "product_type": "d21ap",
+                "variants": ["d21ap"],
+                "chip": "A12",
+                "ios_min": "12.0",
+                "ios_max": "18.x",
+                "release_date": "2018-10-26",
+                "device_type": "iPhone",
+            },
+            "iPhone10,3": {
+                "marketing_name": "iPhone XS Max",
+                "product_type": "d22ap",
+                "variants": ["d22ap"],
+                "chip": "A12",
+                "ios_min": "12.0",
+                "ios_max": "18.x",
+                "release_date": "2018-09-21",
+                "device_type": "iPhone",
+            },
+            "iPhone10,4": {
+                "marketing_name": "iPhone XS (GSM)",
+                "product_type": "d201ap",
+                "variants": ["d201ap"],
+                "chip": "A12",
+                "ios_min": "12.0",
+                "ios_max": "18.x",
+                "release_date": "2018-09-21",
+                "device_type": "iPhone",
+            },
+            "iPhone10,5": {
+                "marketing_name": "iPhone XR (GSM)",
+                "product_type": "d211ap",
+                "variants": ["d211ap"],
+                "chip": "A12",
+                "ios_min": "12.0",
+                "ios_max": "18.x",
+                "release_date": "2018-10-26",
+                "device_type": "iPhone",
+            },
+            "iPhone10,6": {
+                "marketing_name": "iPhone XS Max (GSM)",
+                "product_type": "d221ap",
+                "variants": ["d221ap"],
+                "chip": "A12",
+                "ios_min": "12.0",
+                "ios_max": "18.x",
+                "release_date": "2018-09-21",
+                "device_type": "iPhone",
+            },
+            "iPad5,1": {
+                "marketing_name": "iPad (5th generation)",
+                "product_type": "j96ap",
+                "variants": ["j96ap"],
+                "chip": "A9",
+                "ios_min": "9.2",
+                "ios_max": "16.7.x",
+                "release_date": "2017-03-24",
+                "device_type": "iPad",
+            },
+            "iPad5,2": {
+                "marketing_name": "iPad (5th generation)",
+                "product_type": "j97ap",
+                "variants": ["j97ap"],
+                "chip": "A9",
+                "ios_min": "9.2",
+                "ios_max": "16.7.x",
+                "release_date": "2017-03-24",
+                "device_type": "iPad",
+            },
+            "iPad5,3": {
+                "marketing_name": "iPad Air 2",
+                "product_type": "j81ap",
+                "variants": ["j81ap"],
+                "chip": "A8X",
+                "ios_min": "8.1",
+                "ios_max": "12.5.x",
+                "release_date": "2014-10-16",
+                "device_type": "iPad",
+            },
+            "iPad5,4": {
+                "marketing_name": "iPad Air 2",
+                "product_type": "j82ap",
+                "variants": ["j82ap"],
+                "chip": "A8X",
+                "ios_min": "8.1",
+                "ios_max": "12.5.x",
+                "release_date": "2014-10-16",
+                "device_type": "iPad",
+            },
+            "iPad6,3": {
+                "marketing_name": "iPad Pro 9.7-inch",
+                "product_type": "j127ap",
+                "variants": ["j127ap"],
+                "chip": "A9X",
+                "ios_min": "9.3",
+                "ios_max": "13.7.x",
+                "release_date": "2016-03-31",
+                "device_type": "iPad",
+            },
+            "iPad6,4": {
+                "marketing_name": "iPad Pro 9.7-inch",
+                "product_type": "j128ap",
+                "variants": ["j128ap"],
+                "chip": "A9X",
+                "ios_min": "9.3",
+                "ios_max": "13.7.x",
+                "release_date": "2016-03-31",
+                "device_type": "iPad",
+            },
+            "iPad6,7": {
+                "marketing_name": "iPad Pro 12.9-inch (1st generation)",
+                "product_type": "j98aap",
+                "variants": ["j98aap"],
+                "chip": "A9X",
+                "ios_min": "9.1",
+                "ios_max": "13.7.x",
+                "release_date": "2015-11-11",
+                "device_type": "iPad",
+            },
+            "iPad6,8": {
+                "marketing_name": "iPad Pro 12.9-inch (1st generation)",
+                "product_type": "j99aap",
+                "variants": ["j99aap"],
+                "chip": "A9X",
+                "ios_min": "9.1",
+                "ios_max": "13.7.x",
+                "release_date": "2015-11-11",
+                "device_type": "iPad",
+            },
+            "iPad6,11": {
+                "marketing_name": "iPad (6th generation)",
+                "product_type": "j71sap",
+                "variants": ["j71sap", "j71tap"],
+                "chip": "A10",
+                "ios_min": "10.2",
+                "ios_max": "17.x",
+                "release_date": "2018-03-27",
+                "device_type": "iPad",
+            },
+            "iPad6,12": {
+                "marketing_name": "iPad (6th generation)",
+                "product_type": "j72sap",
+                "variants": ["j72sap", "j72tap"],
+                "chip": "A10",
+                "ios_min": "10.2",
+                "ios_max": "17.x",
+                "release_date": "2018-03-27",
+                "device_type": "iPad",
+            },
+            "iPad7,1": {
+                "marketing_name": "iPad Pro 12.9-inch (2nd generation)",
+                "product_type": "j120ap",
+                "variants": ["j120ap"],
+                "chip": "A10X",
+                "ios_min": "10.2",
+                "ios_max": "17.x",
+                "release_date": "2017-06-05",
+                "device_type": "iPad",
+            },
+            "iPad7,2": {
+                "marketing_name": "iPad Pro 12.9-inch (2nd generation)",
+                "product_type": "j121ap",
+                "variants": ["j121ap"],
+                "chip": "A10X",
+                "ios_min": "10.2",
+                "ios_max": "17.x",
+                "release_date": "2017-06-05",
+                "device_type": "iPad",
+            },
+            "iPad7,3": {
+                "marketing_name": "iPad Pro 10.5-inch",
+                "product_type": "j207ap",
+                "variants": ["j207ap"],
+                "chip": "A10X",
+                "ios_min": "10.2",
+                "ios_max": "17.x",
+                "release_date": "2017-06-05",
+                "device_type": "iPad",
+            },
+            "iPad7,4": {
+                "marketing_name": "iPad Pro 10.5-inch",
+                "product_type": "j208ap",
+                "variants": ["j208ap"],
+                "chip": "A10X",
+                "ios_min": "10.2",
+                "ios_max": "17.x",
+                "release_date": "2017-06-05",
+                "device_type": "iPad",
+            },
+            "iPad7,5": {
+                "marketing_name": "iPad (7th generation)",
+                "product_type": "j71bap",
+                "variants": ["j71bap"],
+                "chip": "A10",
+                "ios_min": "10.2",
+                "ios_max": "18.x",
+                "release_date": "2019-03-18",
+                "device_type": "iPad",
+            },
+            "iPad7,6": {
+                "marketing_name": "iPad (7th generation)",
+                "product_type": "j72bap",
+                "variants": ["j72bap"],
+                "chip": "A10",
+                "ios_min": "10.2",
+                "ios_max": "18.x",
+                "release_date": "2019-03-18",
+                "device_type": "iPad",
+            },
+            "iPad7,11": {
+                "marketing_name": "iPad (7th generation)",
+                "product_type": "j171ap",
+                "variants": ["j171ap"],
+                "chip": "A10",
+                "ios_min": "10.2",
+                "ios_max": "18.x",
+                "release_date": "2019-03-18",
+                "device_type": "iPad",
+            },
+            "iPad7,12": {
+                "marketing_name": "iPad (7th generation)",
+                "product_type": "j172ap",
+                "variants": ["j172ap"],
+                "chip": "A10",
+                "ios_min": "10.2",
+                "ios_max": "18.x",
+                "release_date": "2019-03-18",
+                "device_type": "iPad",
+            },
+        }
+    }
+
+
+def save_device_db(db: Dict):
+    """Save device database."""
+    DEVICE_DB.write_text(json.dumps(db, indent=2))
+
+
+def cmd_list(args):
+    """List all devices."""
+    ensure_db_dir()
+    db = load_or_create_device_db()
+
+    print(f"[*] Known devices ({len(db['devices'])} total):")
+    print("")
+
+    for model_id, info in sorted(db["devices"].items()):
+        chip = info.get("chip", "?")
+        print(f"{model_id:12} {info['marketing_name']:20} ({info.get('product_type', '?'):8}) Chip: {chip}")
+
+    return 0
+
+
+def cmd_info(args):
+    """Show device info."""
+    ensure_db_dir()
+
+    if not args.device:
+        print("[-] Usage: hackit-device info <model_id or product_type>")
+        return 1
+
+    db = load_or_create_device_db()
+
+    # Search by model ID or product type
+    device_info = None
+    model_id = None
+
+    if args.device in db["devices"]:
+        model_id = args.device
+        device_info = db["devices"][args.device]
+    else:
+        # Search by product type
+        for mid, info in db["devices"].items():
+            if info.get("product_type") == args.device:
+                model_id = mid
+                device_info = info
+                break
+
+    if not device_info:
+        print(f"[-] Device not found: {args.device}")
+        return 1
+
+    print(f"[*] Device info: {model_id}")
+    print("")
+    print(f"Name:        {device_info.get('marketing_name', '?')}")
+    print(f"Product:     {device_info.get('product_type', '?')}")
+    print(f"Variants:    {', '.join(device_info.get('variants', []))}")
+    print(f"Chip:        {device_info.get('chip', '?')}")
+    print(f"iOS Range:   {device_info.get('ios_min', '?')} - {device_info.get('ios_max', '?')}")
+    print(f"Released:    {device_info.get('release_date', '?')}")
+
+    return 0
+
+
+def cmd_search(args):
+    """Search devices."""
+    ensure_db_dir()
+
+    if not args.query:
+        print("[-] Usage: hackit-device search <name|chip|product_type>")
+        return 1
+
+    db = load_or_create_device_db()
+    query = args.query.lower()
+
+    results = []
+    for mid, info in db["devices"].items():
+        if (query in info.get("marketing_name", "").lower() or
+            query in info.get("chip", "").lower() or
+            query in info.get("product_type", "").lower()):
+            results.append((mid, info))
+
+    if not results:
+        print(f"[-] No devices match: {args.query}")
+        return 0
+
+    print(f"[*] Found {len(results)} device(s):")
+    print("")
+    for mid, info in results:
+        print(f"{mid:12} {info['marketing_name']:20} Chip: {info.get('chip', '?')}")
+
+    return 0
+
+
+def cmd_vulns(args):
+    """Show vulnerabilities for a device."""
+    print("[*] Device vulnerability information:")
+    print("")
+    print("Vulnerability database structure:")
+    print("  - CVE mapping per device/iOS combo")
+    print("  - Checkm8 vulnerability (A5-A11)")
+    print("  - Dopamine/Serotonin (A12-A17)")
+    print("  - Core Trust/AMFI gaps")
+    print("")
+    print("[*] To add vulnerability data:")
+    print("    1. Extract device diagnostics from WinHKI archives")
+    print("    2. Map CVEs to device/iOS combinations")
+    print("    3. Run: hackit-device import <data_file>")
+
+    return 0
+
+
+def cmd_compatible(args):
+    """Show compatible jailbreaks/bypasses."""
+    ensure_db_dir()
+
+    if not args.device:
+        print("[-] Usage: hackit-device compatible <model_id or product_type>")
+        return 1
+
+    db = load_or_create_device_db()
+    device_info = None
+
+    if args.device in db["devices"]:
+        device_info = db["devices"][args.device]
+    else:
+        for mid, info in db["devices"].items():
+            if info.get("product_type") == args.device:
+                device_info = info
+                break
+
+    if not device_info:
+        print(f"[-] Device not found: {args.device}")
+        return 1
+
+    chip = device_info.get("chip", "?")
+    ios_max = device_info.get("ios_max", "?")
+
+    print(f"[*] Compatible methods for {device_info['marketing_name']} ({chip}):")
+    print("")
+
+    if chip in ["A5", "A6", "A7", "A8", "A9", "A9X", "A10", "A10X", "A11"]:
+        print("✓ Checkm8 (BootROM exploit)")
+        print("  - checkra1n (jailbreak)")
+        print("  - palera1n (rootless/rootful)")
+        print("  - gaster (raw exploit)")
+        print("  - Path A (activation bypass)")
+        print("")
+
+    if chip in ["A12", "A13", "A14", "A15", "A16", "A17"]:
+        print("✓ Dopamine (PPL/SPTM bypass)")
+        if "15." in ios_max or "16." in ios_max or "17." in ios_max or "18." in ios_max:
+            print(f"  - iOS 15.0-17.3.1 (A12-A16)")
+            print(f"  - iOS 15.0-18.7.1 (A12-A13 via momentarius)")
+        print("")
+        print("✓ Serotonin (kfd exploit)")
+        if "16." in ios_max:
+            print(f"  - iOS 16.0-16.6.1 (A12-A16)")
+        print("")
+
+    print("✓ iCloud/Activation Bypass")
+    print("  - Jailbreak-based (SSH to device)")
+    print("  - Service-based (bypass-hello)")
+    print("  - SSHRD ramdisk (iOS 14-16.x)")
+
+    return 0
+
+
+def cmd_import(args):
+    """Import device diagnostics."""
+    print("[*] Device diagnostic import utility:")
+    print("")
+    print("Step 1: Extract WinHKI archives")
+    print("  - Use original Windows unlock tool")
+    print("  - Or reverse-engineer WinHKI format")
+    print("  - Extract to: /tmp/device_diagnostics/")
+    print("")
+    print("Step 2: Convert to JSON")
+    print("  - Create mapping of device → diagnostic data")
+    print("  - Include: chip, vulnerability status, iOS ranges")
+    print("")
+    print("Step 3: Run import")
+    print(f"  - hackit-device import <json_file>")
+    print("")
+    print("[!] WinHKI extraction is not yet implemented.")
+    print("[!] This is a placeholder for future integration.")
+
+    return 0
+
+
+def cmd_usb_info(args):
+    """Show USB device mode information."""
+    ensure_db_dir()
+
+    if not USB_PID_DB.exists():
+        print("[-] USB PID database not found")
+        return 1
+
+    pid_db = json.loads(USB_PID_DB.read_text())
+
+    if not args.pid and not args.mode:
+        # Show all modes
+        print("[*] USB Device Modes (from Apple USB driver)")
+        print("")
+        for mode_name, mode_info in pid_db["device_modes"].items():
+            count = mode_info.get("count", 0)
+            print(f"{mode_name:15} {mode_info['name']}")
+            print(f"{'':15} {mode_info['description']}")
+            print(f"{'':15} {count} PIDs")
+            print("")
+        return 0
+
+    if args.pid:
+        pid = args.pid.lower()
+        if not pid.startswith("0x"):
+            pid = "0x" + pid
+
+        mode = pid_db["pid_to_mode"].get(pid)
+        if not mode:
+            print(f"[-] PID not found: {pid}")
+            return 1
+
+        mode_info = pid_db["device_modes"][mode]
+        print(f"[*] USB PID: {pid}")
+        print(f"Mode:        {mode}")
+        print(f"Name:        {mode_info['name']}")
+        print(f"Description: {mode_info['description']}")
+        print(f"Exploitable: {'Yes (Checkm8)' if mode_info.get('checkm8_vulnerable') else 'No'}")
+
+        if "notes" in mode_info:
+            print(f"Notes:       {mode_info['notes']}")
+
+        return 0
+
+    if args.mode:
+        mode = args.mode
+        if mode not in pid_db["device_modes"]:
+            print(f"[-] Mode not found: {mode}")
+            print(f"Valid modes: {', '.join(pid_db['device_modes'].keys())}")
+            return 1
+
+        mode_info = pid_db["device_modes"][mode]
+        pids = mode_info.get("pids", [])
+
+        print(f"[*] USB Mode: {mode}")
+        print(f"Name:        {mode_info['name']}")
+        print(f"Description: {mode_info['description']}")
+        print(f"PIDs:        {len(pids)} total")
+        print("")
+
+        # Print PIDs in columns
+        for i, pid in enumerate(pids):
+            print(f"  {pid}", end="")
+            if (i + 1) % 6 == 0:
+                print()
+        if len(pids) % 6 != 0:
+            print()
+
+        return 0
+
+
+def cmd_usb_detect(args):
+    """Detect device from USB output (lsusb format)."""
+    ensure_db_dir()
+
+    if not USB_PID_DB.exists():
+        print("[-] USB PID database not found")
+        return 1
+
+    pid_db = json.loads(USB_PID_DB.read_text())
+
+    print("[*] USB Device Detection:")
+    print("")
+    print("Run 'lsusb' to list connected devices, then use:")
+    print("  hackit-device usb-detect --pid <pid>")
+    print("")
+    print("Example:")
+    print("  $ lsusb")
+    print("  Bus 001 Device 005: ID 05ac:1220 Apple Inc. ...")
+    print("")
+    print("  $ hackit-device usb-detect --pid 1220")
+    print("")
+
+    if args.pid:
+        pid = args.pid.lower()
+        if not pid.startswith("0x"):
+            pid = "0x" + pid
+
+        mode = pid_db["pid_to_mode"].get(pid)
+        if not mode:
+            print(f"[-] PID not recognized: {pid}")
+            print("[*] May be third-party device or newer Apple device")
+            return 1
+
+        mode_info = pid_db["device_modes"][mode]
+        print(f"[+] Device detected: {mode_info['name']}")
+        print(f"    Mode: {mode}")
+        print(f"    Exploitable: {'Yes (Checkm8)' if mode_info.get('checkm8_vulnerable') else 'No'}")
+
+        if mode == "iDFU":
+            print("")
+            print("[*] Next steps:")
+            print("    1. Device is in BootROM DFU mode")
+            print("    2. Run: hackit jailbreak")
+            print("    3. Or: hackit tool gaster --exploit")
+
+        return 0
+
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-device", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="List all devices").set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("info", help="Show device details")
+    p.add_argument("device", nargs="?", help="Model ID or product type")
+    p.set_defaults(fn=cmd_info)
+
+    p = sub.add_parser("search", help="Search devices")
+    p.add_argument("query", nargs="?", help="Name/chip/product type to search")
+    p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser("vulns", help="Device vulnerabilities")
+    p.set_defaults(fn=cmd_vulns)
+
+    p = sub.add_parser("compatible", help="Compatible jailbreaks/bypasses")
+    p.add_argument("device", nargs="?", help="Model ID or product type")
+    p.set_defaults(fn=cmd_compatible)
+
+    p = sub.add_parser("import", help="Import device diagnostics")
+    p.add_argument("file", nargs="?", help="Diagnostic data JSON file")
+    p.set_defaults(fn=cmd_import)
+
+    p = sub.add_parser("usb-info", help="USB device mode information")
+    p.add_argument("--pid", help="Show info for specific USB PID (e.g., 1220)")
+    p.add_argument("--mode", help="Show all PIDs for mode (iDFU, iBoot, iOS_device, iPod)")
+    p.set_defaults(fn=cmd_usb_info)
+
+    p = sub.add_parser("usb-detect", help="Detect device mode from USB PID")
+    p.add_argument("--pid", help="USB Product ID from lsusb (e.g., 1220)")
+    p.set_defaults(fn=cmd_usb_detect)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

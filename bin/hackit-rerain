@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""
+hackit-rerain -- ReRa1n jailbreak manager (XNU developers).
+
+ReRa1n is a semi-tethered jailbreak for A14-A18 Pro devices.
+Supports iOS 16.0 - 18.3+ with persistent jailbreak environment.
+
+Modern alternative to Dopamine for A14+ devices with better stability
+on newer iOS versions (16.7.10+, 17.x, 18.x).
+
+Subcommands:
+  check              Report if connected device supports ReRa1n
+  fetch-prebuilt     Download latest ReRa1n prebuilt release
+  list-versions      Show available ReRa1n releases on GitHub
+  help               Show ReRa1n usage instructions
+  compatibility      Show device compatibility matrix
+"""
+
+import argparse, json, os, re, subprocess, sys, time
+from pathlib import Path
+from urllib.request import Request, urlopen, urlretrieve
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+RERAIN_DIR = TOOLKIT_ROOT / "rerain"
+
+COMPATIBLE_DEVICES = {
+    "iPhone13": {"name": "iPhone 12", "chips": ["A14"], "ios_range": ["15.0", "17.3.1"]},
+    "iPhone14": {"name": "iPhone 13/14", "chips": ["A15", "A16"], "ios_range": ["16.0", "18.3"]},
+    "iPhone15": {"name": "iPhone 15/Pro", "chips": ["A17 Pro"], "ios_range": ["17.0", "18.3"]},
+    "iPhone16": {"name": "iPhone 16/Pro", "chips": ["A18", "A18 Pro"], "ios_range": ["18.0", "18.3"]},
+    "iPad13": {"name": "iPad Air 4 / iPad (10th gen)", "chips": ["A14"], "ios_range": ["15.0", "18.3"]},
+    "iPad14": {"name": "iPad Pro (5th gen) / iPad Air 5", "chips": ["A15", "M1"], "ios_range": ["16.0", "18.3"]},
+}
+
+def check_device():
+    """Query connected device product type and iOS version."""
+    r = subprocess.run(["ideviceinfo", "-k", "ProductType"],
+                       capture_output=True, text=True, timeout=5)
+    prod = r.stdout.strip() if r.returncode == 0 else ""
+    r = subprocess.run(["ideviceinfo", "-k", "ProductVersion"],
+                       capture_output=True, text=True, timeout=5)
+    ios = r.stdout.strip() if r.returncode == 0 else ""
+    return prod, ios
+
+def ver_le(a, b):
+    """a <= b as dotted-decimal iOS versions."""
+    def norm(s):
+        parts = [int(x) for x in s.split(".")]
+        while len(parts) < 3: parts.append(0)
+        return tuple(parts)
+    try: return norm(a) <= norm(b)
+    except Exception: return False
+
+def cmd_check(args):
+    prod, ios = check_device()
+    if not prod:
+        print("[-] No device detected in normal mode")
+        return
+    print(f"[*] Device: {prod}   iOS: {ios}")
+    fam = prod.split(",")[0]
+    if fam not in COMPATIBLE_DEVICES:
+        print(f"[-] {fam} NOT supported by ReRa1n (A14+ only)")
+        print("    ReRa1n supports: iPhone 12, 13, 14, 15, 16 series / iPad Air 4+, iPad Pro (5th gen+)")
+        return
+
+    info = COMPATIBLE_DEVICES[fam]
+    lo, hi = info["ios_range"]
+    if ver_le(lo, ios) and ver_le(ios, hi):
+        print(f"[+] COMPATIBLE: {info['name']} on iOS {ios} is in ReRa1n's range ({lo}..{hi})")
+        print(f"[+] Chips: {', '.join(info['chips'])}")
+        print(f"[+] Next: sudo hackit-rerain fetch-prebuilt")
+    else:
+        print(f"[-] iOS {ios} is OUT of ReRa1n's range ({lo}..{hi}) for {fam}")
+
+def cmd_list_versions(args):
+    """Show ReRa1n releases on GitHub."""
+    try:
+        req = Request("https://api.github.com/repos/XNUDevTeam/ReRa1n/releases",
+                      headers={"User-Agent": "hackit-rerain/1.0"})
+        with urlopen(req, timeout=15) as r:
+            releases = json.loads(r.read())
+            print(f"ReRa1n releases (showing latest 10):\n")
+            for rel in releases[:10]:
+                tag = rel.get("tag_name", "unknown")
+                name = rel.get("name", tag)
+                date = rel.get("published_at", "").split("T")[0]
+                print(f"  {tag:<12} {name:<30} {date}")
+    except Exception as e:
+        print(f"[-] Could not fetch releases: {e}")
+
+def cmd_fetch(args):
+    """Download latest ReRa1n release."""
+    RERAIN_DIR.mkdir(exist_ok=True)
+    try:
+        req = Request("https://api.github.com/repos/XNUDevTeam/ReRa1n/releases/latest",
+                      headers={"User-Agent": "hackit-rerain/1.0"})
+        with urlopen(req, timeout=15) as r:
+            release = json.loads(r.read())
+            tag = release.get("tag_name", "unknown")
+            asset = next((a for a in release.get("assets", [])
+                         if a["name"].endswith((".dmg", ".tar.gz", ".zip"))), None)
+            if not asset:
+                print("[-] No suitable asset in latest release")
+                return
+            out = RERAIN_DIR / f"ReRa1n-{tag}.{asset['name'].split('.')[-1]}"
+            if out.exists() and out.stat().st_size == asset["size"]:
+                print(f"[+] Already downloaded: {out}")
+                return out
+            print(f"[*] Downloading {asset['name']} ({asset['size'] // 1024}KB)...")
+            urlretrieve(asset["browser_download_url"], str(out))
+            print(f"[+] {out}")
+            return out
+    except Exception as e:
+        print(f"[-] Error: {e}")
+
+def cmd_compatibility(args):
+    print("""
+ReRa1n Device Compatibility Matrix (A14-A18 Pro only):
+
+Device Family        Chips               iOS Range       Status
+═══════════════════════════════════════════════════════════════════
+iPhone 12           A14                 15.0 - 17.3.1   ✓ Supported
+iPhone 13/14        A15, A16            16.0 - 18.3     ✓ Supported
+iPhone 15/Pro       A17 Pro             17.0 - 18.3     ✓ Supported
+iPhone 16/Pro       A18, A18 Pro        18.0 - 18.3     ✓ Supported
+
+iPad Air 4          A14                 15.0 - 18.3     ✓ Supported
+iPad Air 5          A15                 16.0 - 18.3     ✓ Supported
+iPad Pro 5th gen    M1, A12Z            16.0 - 18.3     ✓ Supported
+
+iPod touch 7        A10                 ─               ✗ Not supported
+
+Installation:
+1. Download ReRa1n macOS/Linux tool
+2. Connect device in normal mode
+3. Run: sudo hackit-rerain fetch-prebuilt
+4. Launch ReRa1n and follow on-screen prompts
+5. Device will jailbreak and persist across reboots (semi-tethered)
+
+Notes:
+• ReRa1n is more stable than Dopamine on iOS 16.7+
+• Preferred for A14-A18 devices on modern iOS versions
+• Does NOT require computer after initial setup (semi-tethered)
+• SSH access available immediately after jailbreak
+• Package manager: Sileo (built-in)
+
+For older A-series (A5-A11): Use checkra1n or Palera1n
+For A12-A13 on iOS 15-17: Dopamine or Serotonin may be more stable
+""")
+
+def cmd_help(args):
+    print("""
+ReRa1n Quick Start:
+
+1. Check device compatibility:
+   $ hackit-rerain check
+   [+] COMPATIBLE: iPhone 15 on iOS 18.1
+
+2. Fetch the latest ReRa1n release:
+   $ sudo hackit-rerain fetch-prebuilt
+   [+] Downloaded: rerain/ReRa1n-2.0.tar.gz
+
+3. On your macOS/Linux workstation:
+   $ tar xzf rerain/ReRa1n-*.tar.gz
+   $ cd ReRa1n-*
+   $ sudo ./rerain
+   [*] ReRa1n running... connect device when prompted
+
+4. On the iOS device:
+   • Plug in the cable when ReRa1n asks
+   • Watch for the jailbreak notification
+   • Device will reboot jailbroken
+   • Open Sileo (or install from App Store post-jailbreak)
+
+5. Post-jailbreak:
+   $ hackit ssh               # SSH to the device
+   $ hackit app-manage       # Manage apps
+   $ hackit live              # Live extraction
+
+Troubleshooting:
+• Device fails to connect: Try unplugging and replugging USB
+• ReRa1n stalls: Reboot device into normal mode and retry
+• No SSH after jailbreak: Wait 30s, usbmuxd may be initializing
+
+See: https://github.com/XNUDevTeam/ReRa1n
+""")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-rerain",
+        description="ReRa1n jailbreak manager for A14-A18 Pro devices")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    sub.add_parser("fetch-prebuilt").set_defaults(fn=cmd_fetch)
+    sub.add_parser("list-versions").set_defaults(fn=cmd_list_versions)
+    sub.add_parser("compatibility").set_defaults(fn=cmd_compatibility)
+    sub.add_parser("help").set_defaults(fn=cmd_help)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,237 @@
+#!/bin/bash
+#
+# iOS Screen Time Passcode Removal Tool
+# Remove parental controls / Screen Time passcode from device
+# Supports iOS 12-18+
+#
+# Usage: hackit-screentime-remove [device-udid]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+source "$TOOLKIT_DIR/lib/hackit-recovery.sh"
+
+# Source Phase 3 backup library
+source "$TOOLKIT_DIR/lib/hackit-backup.sh"
+
+# Trap errors for automatic recovery
+trap 'trap_error ${LINENO} $?' ERR
+
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log_info() { echo -e "${CYAN}[*]${NC} $*"; }
+log_ok()   { echo -e "${GREEN}[+]${NC} $*"; }
+log_err()  { echo -e "${RED}[-]${NC} $*"; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $*"; }
+
+show_help() {
+    cat << 'EOF'
+iOS Screen Time Passcode Removal - Remove parental controls
+
+Usage: hackit-screentime-remove [method]
+
+Methods:
+  ssh-remove          - Remove via SSH (jailbroken device)
+  database-remove     - Remove from Screen Time database
+  preferences-remove  - Remove from preferences files
+  ramdisk-remove      - Remove via ramdisk (iOS 14-16)
+
+⚠️  WARNING: Requires jailbroken device or ramdisk access
+
+Supports iOS 12-18+ (parental controls / Screen Time)
+
+Examples:
+  hackit-screentime-remove ssh-remove
+  hackit-screentime-remove database-remove
+  hackit-screentime-remove ramdisk-remove
+EOF
+}
+
+# Method 1: SSH Screen Time Removal
+ssh_screentime_remove() {
+    log_info "Screen Time Removal via SSH"
+    log_warn "Device must be jailbroken with SSH access"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed. Device not jailbroken or SSH unavailable."
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing Screen Time passcode..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing Screen Time passcode..."
+
+# Remove Screen Time database
+rm -f /var/mobile/Library/com.apple.sharedfilelist/com.apple.ScreenTime.plist 2>/dev/null || true
+rm -f /var/mobile/Library/Screen\ Time/* 2>/dev/null || true
+
+# Remove from preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.screencaptureui 2>/dev/null || true
+
+# Remove parental controls
+defaults delete /var/mobile/Library/Preferences/com.apple.familycircle 2>/dev/null || true
+
+# Remove restrictions
+defaults delete /var/mobile/Library/Preferences/com.apple.restrictedui.plist 2>/dev/null || true
+
+# Remove Screen Time framework
+rm -rf /var/mobile/Library/Screen\ Time 2>/dev/null || true
+
+# Clear LaunchAgent
+rm -f /var/mobile/Library/LaunchAgents/com.apple.ScreenTime.* 2>/dev/null || true
+
+echo "[+] Screen Time removed"
+killall SpringBoard
+SSHCMD
+
+    log_ok "Screen Time removed via SSH"
+}
+
+# Method 2: Database Removal
+database_remove() {
+    log_info "Screen Time Removal via Database"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing Screen Time database..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing Screen Time databases..."
+
+# iOS 12-15 Screen Time location
+rm -f /var/mobile/Library/com.apple.sharedfilelist/com.apple.ScreenTime.plist 2>/dev/null || true
+
+# iOS 16+ Screen Time location
+rm -f /var/mobile/Library/Screen\ Time/com.apple.screencaptureui 2>/dev/null || true
+
+# Remove CoreData
+rm -rf /var/mobile/Library/CoreData/ScreenTime 2>/dev/null || true
+
+# Remove caches
+rm -rf /var/mobile/Library/Caches/com.apple.ScreenTime 2>/dev/null || true
+
+echo "[+] Screen Time databases removed"
+SSHCMD
+
+    log_ok "Screen Time database removed"
+}
+
+# Method 3: Preferences Removal
+preferences_remove() {
+    log_info "Screen Time Removal via Preferences"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing Screen Time preferences..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing Screen Time preferences..."
+
+# Remove all Screen Time prefs
+defaults delete /var/mobile/Library/Preferences/.GlobalPreferences com.apple.ScreenTime.ScreenTimeEnabled 2>/dev/null || true
+defaults delete /var/mobile/Library/Preferences/.GlobalPreferences com.apple.ScreenTimePassword 2>/dev/null || true
+
+# Remove Screen Time passcode
+defaults delete /var/mobile/Library/Preferences/com.apple.sharedfilelist 2>/dev/null || true
+
+# Reset restrictions
+defaults write /var/mobile/Library/Preferences/com.apple.restrictedui RestrictedUILevel -int 0 2>/dev/null || true
+
+echo "[+] Screen Time preferences removed"
+SSHCMD
+
+    log_ok "Screen Time preferences removed"
+}
+
+# Method 4: Ramdisk Removal
+ramdisk_remove() {
+    log_info "Screen Time Removal via Ramdisk"
+    log_warn "Device must be in DFU mode"
+
+    log_info "Building SSHRD ramdisk..."
+    cd "$TOOLKIT_DIR/tools/SSHRD_Script" 2>/dev/null || {
+        log_err "SSHRD_Script not found. Run option 1 (Complete Installation) first."
+        return 1
+    }
+
+    ./sshrd.sh "" || {
+        log_err "SSHRD boot failed"
+        return 1
+    }
+
+    sleep 2
+    log_ok "Ramdisk booted"
+    log_info "Removing Screen Time from mounted filesystem..."
+
+    ssh -o ConnectTimeout=10 root@localhost << 'SSHCMD'
+echo "[*] Removing Screen Time from mounted filesystem..."
+
+MOUNT="/mnt"
+
+# Remove Screen Time files
+rm -rf "$MOUNT/var/mobile/Library/Screen Time" 2>/dev/null || true
+rm -rf "$MOUNT/var/mobile/Library/CoreData/ScreenTime" 2>/dev/null || true
+rm -rf "$MOUNT/var/mobile/Library/Caches/com.apple.ScreenTime" 2>/dev/null || true
+
+# Remove preferences
+rm -f "$MOUNT/var/mobile/Library/Preferences/.GlobalPreferences" 2>/dev/null || true
+
+echo "[+] Screen Time removed from mounted filesystem"
+SSHCMD
+
+    log_ok "Screen Time removal via ramdisk complete"
+}
+
+# Main entry point
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    show_help
+    exit 0
+fi
+
+METHOD="${1:-ssh-remove}"
+
+log_info "iOS Screen Time Passcode Removal"
+log_info "Method: $METHOD"
+echo ""
+
+case "$METHOD" in
+    ssh-remove)
+        ssh_screentime_remove
+        ;;
+    database-remove)
+        database_remove
+        ;;
+    preferences-remove)
+        preferences_remove
+        ;;
+    ramdisk-remove)
+        ramdisk_remove
+        ;;
+    *)
+        log_err "Unknown method: $METHOD"
+        show_help
+        exit 1
+        ;;
+esac
+
+log_ok "Screen Time removal operation complete"

@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""
+Batch Multi-Device Operations Manager
+Handle 5+ iOS devices in parallel with progress tracking and error recovery
+Production-grade batch jailbreaking and management
+"""
+
+import os
+import sys
+import json
+import subprocess
+import time
+import argparse
+import threading
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+import concurrent.futures
+from datetime import datetime
+
+class OperationType(Enum):
+    """Batch operation types"""
+    TEST = "test"
+    JAILBREAK = "jailbreak"
+    INSTALL = "install"
+    BACKUP = "backup"
+    RESTORE = "restore"
+    VALIDATE = "validate"
+
+class DeviceStatus(Enum):
+    """Device operation status"""
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    SUCCESS = "success"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    TIMEOUT = "timeout"
+
+@dataclass
+class Device:
+    """Device configuration"""
+    host: str
+    name: str = ""
+    chip: str = ""
+    ios: str = ""
+    method: str = ""  # Jailbreak method
+    timeout_sec: int = 300
+
+@dataclass
+class BatchTask:
+    """Single batch task result"""
+    device_id: str
+    operation: str
+    status: str
+    started_at: str
+    completed_at: Optional[str] = None
+    duration_sec: float = 0
+    output: Optional[str] = None
+    error: Optional[str] = None
+    retry_count: int = 0
+
+@dataclass
+class BatchJobResult:
+    """Complete batch job result"""
+    job_id: str
+    operation: str
+    timestamp: str
+    total_devices: int
+    successful: int
+    failed: int
+    skipped: int
+    timeout: int
+    success_rate: float
+    estimated_time_min: float
+    tasks: List[Dict] = field(default_factory=list)
+    recommendations: List[str] = field(default_factory=list)
+
+class BatchManager:
+    """Multi-device batch operations"""
+
+    def __init__(self, max_workers: int = 5, timeout_sec: int = 300,
+                 retry_count: int = 2, report_dir: Optional[str] = None):
+        self.max_workers = max_workers
+        self.timeout_sec = timeout_sec
+        self.retry_count = retry_count
+        self.report_dir = Path(report_dir or f"{os.path.expanduser('~')}/.hackit/batch-reports")
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file = self.report_dir / "batch.log"
+        self.devices = []
+        self.results = []
+        self.job_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    def log(self, msg: str, level: str = "INFO"):
+        """Log message"""
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        log_msg = f"[{timestamp}] [{level}] {msg}"
+        print(log_msg)
+        with open(self.log_file, 'a') as f:
+            f.write(log_msg + "\n")
+
+    # ========================================================================
+    # Device Management
+    # ========================================================================
+
+    def add_device(self, host: str, name: str = "", chip: str = "",
+                   ios: str = "", method: str = ""):
+        """Add device to batch"""
+        device = Device(host=host, name=name or host, chip=chip,
+                       ios=ios, method=method)
+        self.devices.append(device)
+        self.log(f"Added device: {device.name} ({host})")
+
+    def add_devices_from_file(self, file_path: str):
+        """Load devices from JSON file"""
+        try:
+            with open(file_path, 'r') as f:
+                data = json.load(f)
+
+            for device_info in data.get("devices", []):
+                self.add_device(
+                    host=device_info["host"],
+                    name=device_info.get("name", ""),
+                    chip=device_info.get("chip", ""),
+                    ios=device_info.get("ios", ""),
+                    method=device_info.get("method", "")
+                )
+
+            self.log(f"Loaded {len(self.devices)} devices from {file_path}")
+        except Exception as e:
+            self.log(f"Failed to load devices: {e}", "ERROR")
+            raise
+
+    def list_devices(self) -> List[Dict]:
+        """List all devices"""
+        return [asdict(d) for d in self.devices]
+
+    # ========================================================================
+    # Batch Operations
+    # ========================================================================
+
+    def test_device(self, device: Device) -> BatchTask:
+        """Test single device connectivity"""
+        task = BatchTask(
+            device_id=device.host,
+            operation="test",
+            status=DeviceStatus.IN_PROGRESS.value,
+            started_at=datetime.now().isoformat()
+        )
+
+        try:
+            self.log(f"Testing {device.name}...")
+
+            result = subprocess.run(
+                ["ssh", device.host, "echo connected"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if result.returncode == 0:
+                task.status = DeviceStatus.SUCCESS.value
+                task.output = "Connected"
+            else:
+                task.status = DeviceStatus.FAILED.value
+                task.error = result.stderr
+
+        except subprocess.TimeoutExpired:
+            task.status = DeviceStatus.TIMEOUT.value
+            task.error = "Connection timeout"
+        except Exception as e:
+            task.status = DeviceStatus.FAILED.value
+            task.error = str(e)
+
+        finally:
+            task.completed_at = datetime.now().isoformat()
+
+        return task
+
+    def validate_device(self, device: Device) -> BatchTask:
+        """Run full device validation"""
+        task = BatchTask(
+            device_id=device.host,
+            operation="validate",
+            status=DeviceStatus.IN_PROGRESS.value,
+            started_at=datetime.now().isoformat()
+        )
+
+        try:
+            self.log(f"Validating {device.name}...")
+
+            # Run device test suite
+            result = subprocess.run(
+                ["python3", "bin/hackit-device-test-suite",
+                 "--device", device.host],
+                capture_output=True,
+                text=True,
+                timeout=60
+            )
+
+            if result.returncode == 0:
+                task.status = DeviceStatus.SUCCESS.value
+                task.output = "Device ready"
+                device.chip = self._extract_chip_from_output(result.stdout)
+            else:
+                task.status = DeviceStatus.FAILED.value
+                task.error = "Device validation failed"
+
+        except Exception as e:
+            task.status = DeviceStatus.FAILED.value
+            task.error = str(e)
+
+        finally:
+            task.completed_at = datetime.now().isoformat()
+
+        return task
+
+    def jailbreak_device(self, device: Device) -> BatchTask:
+        """Jailbreak single device"""
+        task = BatchTask(
+            device_id=device.host,
+            operation="jailbreak",
+            status=DeviceStatus.IN_PROGRESS.value,
+            started_at=datetime.now().isoformat()
+        )
+
+        try:
+            self.log(f"Starting jailbreak on {device.name} ({device.method})...")
+
+            if device.method == "checkra1n":
+                cmd = ["python3", "bin/hackit-checkra1n-binary",
+                       "jailbreak", "--device", device.host]
+            elif device.method == "dopamine":
+                cmd = ["python3", "bin/hackit-dopamine-binary",
+                       "jailbreak", "--device", device.host]
+            else:
+                raise ValueError(f"Unknown jailbreak method: {device.method}")
+
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_sec
+            )
+
+            if result.returncode == 0:
+                task.status = DeviceStatus.SUCCESS.value
+                task.output = "Jailbreak successful"
+            else:
+                task.status = DeviceStatus.FAILED.value
+                task.error = result.stderr
+                task.retry_count += 1
+
+        except subprocess.TimeoutExpired:
+            task.status = DeviceStatus.TIMEOUT.value
+            task.error = "Jailbreak timeout"
+            task.retry_count += 1
+        except Exception as e:
+            task.status = DeviceStatus.FAILED.value
+            task.error = str(e)
+
+        finally:
+            task.completed_at = datetime.now().isoformat()
+            task.duration_sec = (datetime.fromisoformat(task.completed_at) -
+                                datetime.fromisoformat(task.started_at)).total_seconds()
+
+        return task
+
+    def backup_device(self, device: Device) -> BatchTask:
+        """Backup device data"""
+        task = BatchTask(
+            device_id=device.host,
+            operation="backup",
+            status=DeviceStatus.IN_PROGRESS.value,
+            started_at=datetime.now().isoformat()
+        )
+
+        try:
+            self.log(f"Backing up {device.name}...")
+
+            backup_dir = self.report_dir / f"backup_{device.host.replace(':', '_')}"
+            backup_dir.mkdir(exist_ok=True)
+
+            # Backup command (example - tar via SSH)
+            result = subprocess.run(
+                ["ssh", device.host,
+                 "tar czf - /var/mobile/Library 2>/dev/null"],
+                stdout=open(backup_dir / "backup.tar.gz", 'wb'),
+                stderr=subprocess.PIPE,
+                timeout=self.timeout_sec
+            )
+
+            if result.returncode == 0:
+                task.status = DeviceStatus.SUCCESS.value
+                task.output = f"Backup saved to {backup_dir}"
+            else:
+                task.status = DeviceStatus.FAILED.value
+                task.error = "Backup failed"
+
+        except Exception as e:
+            task.status = DeviceStatus.FAILED.value
+            task.error = str(e)
+
+        finally:
+            task.completed_at = datetime.now().isoformat()
+            task.duration_sec = (datetime.fromisoformat(task.completed_at) -
+                                datetime.fromisoformat(task.started_at)).total_seconds()
+
+        return task
+
+    def _extract_chip_from_output(self, output: str) -> str:
+        """Extract chip info from command output"""
+        for line in output.split('\n'):
+            if "Chip:" in line:
+                return line.split(":")[-1].strip()
+        return ""
+
+    # ========================================================================
+    # Parallel Execution
+    # ========================================================================
+
+    def run_batch_operation(self, operation: OperationType,
+                           max_retries: bool = True) -> BatchJobResult:
+        """Run batch operation on all devices in parallel"""
+
+        self.log(f"Starting batch {operation.value} on {len(self.devices)} devices")
+        self.log(f"Max workers: {self.max_workers}, Timeout: {self.timeout_sec}s")
+        self.log("="*70)
+
+        start_time = time.time()
+
+        # Execute operations in parallel
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            futures = {}
+
+            for device in self.devices:
+                if operation == OperationType.TEST:
+                    future = executor.submit(self.test_device, device)
+                elif operation == OperationType.VALIDATE:
+                    future = executor.submit(self.validate_device, device)
+                elif operation == OperationType.JAILBREAK:
+                    future = executor.submit(self.jailbreak_device, device)
+                elif operation == OperationType.BACKUP:
+                    future = executor.submit(self.backup_device, device)
+                else:
+                    continue
+
+                futures[future] = device
+
+            # Collect results as they complete
+            for future in concurrent.futures.as_completed(futures):
+                device = futures[future]
+                try:
+                    result = future.result(timeout=self.timeout_sec + 10)
+                    self.results.append(result)
+                    self.log(f"✓ {device.name}: {result.status}")
+                except Exception as e:
+                    self.log(f"✗ {device.name}: {str(e)}", "ERROR")
+                    task = BatchTask(
+                        device_id=device.host,
+                        operation=operation.value,
+                        status=DeviceStatus.FAILED.value,
+                        started_at=datetime.now().isoformat(),
+                        completed_at=datetime.now().isoformat(),
+                        error=str(e)
+                    )
+                    self.results.append(task)
+
+        # Calculate summary
+        elapsed = time.time() - start_time
+        successful = sum(1 for r in self.results if r.status == DeviceStatus.SUCCESS.value)
+        failed = sum(1 for r in self.results if r.status == DeviceStatus.FAILED.value)
+        skipped = sum(1 for r in self.results if r.status == DeviceStatus.SKIPPED.value)
+        timeout = sum(1 for r in self.results if r.status == DeviceStatus.TIMEOUT.value)
+        total = len(self.results)
+
+        success_rate = (successful / total * 100) if total > 0 else 0
+
+        job_result = BatchJobResult(
+            job_id=self.job_id,
+            operation=operation.value,
+            timestamp=datetime.now().isoformat(),
+            total_devices=total,
+            successful=successful,
+            failed=failed,
+            skipped=skipped,
+            timeout=timeout,
+            success_rate=success_rate,
+            estimated_time_min=elapsed / 60,
+            tasks=[asdict(r) for r in self.results]
+        )
+
+        # Generate recommendations
+        if failed > 0:
+            job_result.recommendations.append(f"Fix {failed} failed devices and retry")
+        if timeout > 0:
+            job_result.recommendations.append("Increase timeout for slow devices")
+        if success_rate == 100:
+            job_result.recommendations.append("All devices processed successfully!")
+
+        self.log("="*70)
+        self.log(f"Batch {operation.value} complete: {successful}/{total} successful ({success_rate:.0f}%)")
+
+        return job_result
+
+    def print_summary(self, result: BatchJobResult):
+        """Print batch operation summary"""
+        print(f"\n{'='*70}")
+        print(f"Batch Operation Summary - {result.operation.upper()}")
+        print(f"{'='*70}\n")
+
+        print(f"Job ID: {result.job_id}")
+        print(f"Timestamp: {result.timestamp}")
+        print(f"Elapsed Time: {result.estimated_time_min:.1f} minutes\n")
+
+        print(f"Results:")
+        print(f"  Total Devices:  {result.total_devices}")
+        print(f"  Successful:     {result.successful} ✓")
+        print(f"  Failed:         {result.failed} ✗")
+        print(f"  Skipped:        {result.skipped}")
+        print(f"  Timeout:        {result.timeout}")
+        print(f"  Success Rate:   {result.success_rate:.1f}%\n")
+
+        print(f"Device Results:")
+        for task in result.tasks:
+            status_icon = "✓" if task["status"] == "success" else "✗"
+            print(f"  {status_icon} {task['device_id']:30} {task['status']:15} {task['duration_sec']:6.1f}s")
+            if task.get("output"):
+                print(f"     {task['output']}")
+            if task.get("error"):
+                print(f"     Error: {task['error']}")
+
+        print(f"\nRecommendations:")
+        for rec in result.recommendations:
+            print(f"  • {rec}")
+
+        print(f"\n{'='*70}\n")
+
+    def export_result(self, result: BatchJobResult, format_type: str = "json") -> str:
+        """Export batch result"""
+        if format_type == "json":
+            return json.dumps(asdict(result), indent=2)
+        return ""
+
+    def save_result(self, result: BatchJobResult, filename: Optional[str] = None):
+        """Save batch result to file"""
+        if not filename:
+            filename = f"batch_{result.operation}_{result.job_id}.json"
+
+        file_path = self.report_dir / filename
+
+        with open(file_path, 'w') as f:
+            f.write(self.export_result(result))
+
+        self.log(f"Result saved to {file_path}")
+        return file_path
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Batch Multi-Device Operations - Parallel jailbreaking & management"
+    )
+
+    parser.add_argument("operation", choices=[
+        "test", "validate", "jailbreak", "backup"
+    ], help="Operation to perform")
+
+    parser.add_argument("--devices", required=True, help="Devices JSON file")
+    parser.add_argument("--workers", type=int, default=5, help="Max parallel workers")
+    parser.add_argument("--timeout", type=int, default=300, help="Operation timeout (seconds)")
+    parser.add_argument("--export", choices=["json"], help="Export format")
+    parser.add_argument("--output", help="Output file")
+
+    args = parser.parse_args()
+
+    mgr = BatchManager(max_workers=args.workers, timeout_sec=args.timeout)
+
+    # Load devices
+    try:
+        mgr.add_devices_from_file(args.devices)
+    except Exception as e:
+        print(f"Error loading devices: {e}")
+        sys.exit(1)
+
+    # Run operation
+    operation = OperationType(args.operation)
+    result = mgr.run_batch_operation(operation)
+
+    # Print and export
+    mgr.print_summary(result)
+
+    if args.export:
+        output = mgr.export_result(result, args.export)
+        if args.output:
+            mgr.save_result(result, args.output)
+        else:
+            print(output)
+
+    sys.exit(0 if result.success_rate == 100 else 1)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""
+hackit-timeline -- Correlate every extracted CSV into a unified timeline.
+
+Reads all CSVs produced by hackit-forensics from a forensics/<UDID>/
+folder, extracts every row that carries a timestamp, and emits a single
+chronological timeline (CSV + HTML) with source/type tagging.
+
+Great for pattern-of-life analysis and cross-source correlation --
+e.g. see a call, then messages, then Safari activity, then a location
+fix, all in one view.
+
+Usage:
+  hackit-timeline <forensics_dir> [--out TL] [--from ISO] [--to ISO]
+"""
+
+from __future__ import annotations
+import argparse, csv, datetime, html, re, sys
+from pathlib import Path
+
+# Which columns (case-insensitive) look like timestamps in each CSV?
+TS_HINTS = ("date","created","modified","start","end","visit_date",
+            "last_joined","ts","ts_iso","captured_at","time")
+
+# Which columns to keep as summary per row?
+SUMMARY_HINTS = ("text","summary","title","url","address","body",
+                 "contact","chat","name","direction","from","filename",
+                 "ssid","location")
+
+def is_ts(col):
+    c = col.lower()
+    return any(h in c for h in TS_HINTS)
+
+def is_summary(col):
+    c = col.lower()
+    return any(h in c for h in SUMMARY_HINTS)
+
+def parse_iso(s):
+    if not s: return None
+    s = s.strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%z",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try: return datetime.datetime.strptime(s, fmt)
+        except ValueError: pass
+    return None
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("forensics_dir",
+                    help="Directory of hackit-forensics output (has *.csv)")
+    ap.add_argument("--out", default=None,
+                    help="Output prefix (default: <forensics_dir>/timeline)")
+    ap.add_argument("--from", dest="since",
+                    help="Filter: only events on/after this ISO date")
+    ap.add_argument("--to", dest="until",
+                    help="Filter: only events on/before this ISO date")
+    args = ap.parse_args()
+
+    src = Path(args.forensics_dir)
+    if not src.is_dir():
+        print(f"[-] Not a dir: {src}", file=sys.stderr); sys.exit(1)
+    out_prefix = Path(args.out) if args.out else src / "timeline"
+
+    since = parse_iso(args.since) if args.since else None
+    until = parse_iso(args.until) if args.until else None
+
+    events = []   # (ts_dt, source_file, source_type, summary_text, full_row_dict)
+    for csv_path in sorted(src.glob("*.csv")):
+        source_type = csv_path.stem
+        try:
+            with csv_path.open(encoding="utf-8", newline="") as fh:
+                reader = csv.reader(fh)
+                header = next(reader, None)
+                if not header: continue
+                ts_idx = next((i for i, h in enumerate(header) if is_ts(h)), None)
+                if ts_idx is None: continue
+                summary_idxs = [i for i, h in enumerate(header) if is_summary(h)]
+                for row in reader:
+                    if ts_idx >= len(row): continue
+                    dt = parse_iso(row[ts_idx])
+                    if not dt: continue
+                    if since and dt < since: continue
+                    if until and dt > until: continue
+                    summary_parts = []
+                    for i in summary_idxs:
+                        if i < len(row) and row[i]:
+                            summary_parts.append(f"{header[i]}={row[i][:120]}")
+                    summary = " | ".join(summary_parts) or "(no summary)"
+                    events.append((dt, csv_path.name, source_type,
+                                   summary, dict(zip(header, row))))
+        except Exception as e:
+            print(f"[warn] {csv_path.name}: {e}", file=sys.stderr)
+
+    events.sort(key=lambda e: e[0])
+    print(f"[+] Correlated {len(events)} events from "
+          f"{len(set(e[1] for e in events))} sources")
+
+    # Write CSV
+    csv_out = out_prefix.with_suffix(".csv")
+    with csv_out.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["timestamp","source","type","summary"])
+        for dt, sf, st, summ, _ in events:
+            w.writerow([dt.isoformat(timespec="seconds"), sf, st, summ])
+    print(f"[+] Wrote {csv_out}")
+
+    # Write HTML (color-coded by source type)
+    palette = ["#4a90e2","#7ed321","#f5a623","#bd10e0","#50e3c2",
+               "#ff6b6b","#a29bfe","#fd79a8","#6c5ce7","#00cec9"]
+    type_colors = {}
+    for _, _, st, _, _ in events:
+        if st not in type_colors:
+            type_colors[st] = palette[len(type_colors) % len(palette)]
+
+    html_out = out_prefix.with_suffix(".html")
+    with html_out.open("w", encoding="utf-8") as fh:
+        fh.write("<!DOCTYPE html><html><head><meta charset='utf-8'>")
+        fh.write("<title>Timeline</title><style>")
+        fh.write("""
+        body{font-family:-apple-system,sans-serif;max-width:1100px;
+             margin:20px auto;color:#222;background:#fafafa;padding:0 20px;}
+        h1{border-bottom:2px solid #444;padding-bottom:6px;}
+        .filters{background:#eee;padding:6px 10px;margin:8px 0;font-size:12px;}
+        .day{background:#eaf;padding:4px 10px;margin:14px 0 4px;
+             font-weight:bold;border-radius:3px;}
+        .event{display:flex;padding:4px 6px;border-bottom:1px solid #eee;
+               align-items:flex-start;}
+        .event:hover{background:#fffde7;}
+        .ts{font-family:monospace;color:#666;flex:0 0 90px;font-size:12px;padding-top:2px;}
+        .tag{flex:0 0 130px;padding:1px 6px;margin-right:6px;
+             color:white;font-size:11px;font-weight:bold;border-radius:3px;
+             text-align:center;height:16px;line-height:16px;}
+        .summary{flex:1;font-size:13px;word-break:break-word;}
+        .legend{margin:10px 0;font-size:12px;}
+        .legend span{display:inline-block;padding:2px 8px;color:white;
+                     border-radius:3px;margin-right:4px;font-size:11px;}
+        """)
+        fh.write("</style></head><body>")
+        fh.write(f"<h1>Unified Timeline</h1>")
+        fh.write(f"<div class='filters'>Source: <code>{html.escape(str(src))}</code>"
+                 f" · Events: {len(events)}"
+                 + (f" · Since {args.since}" if args.since else "")
+                 + (f" · Until {args.until}" if args.until else "")
+                 + "</div>")
+        fh.write("<div class='legend'>")
+        for st, color in sorted(type_colors.items()):
+            fh.write(f"<span style='background:{color}'>{html.escape(st)}</span>")
+        fh.write("</div>")
+
+        current_day = None
+        for dt, sf, st, summ, _ in events:
+            day = dt.date().isoformat()
+            if day != current_day:
+                fh.write(f"<div class='day'>{day}</div>")
+                current_day = day
+            fh.write(
+                "<div class='event'>"
+                f"<span class='ts'>{dt.strftime('%H:%M:%S')}</span>"
+                f"<span class='tag' style='background:{type_colors[st]}'>{html.escape(st)}</span>"
+                f"<span class='summary'>{html.escape(summ)}</span></div>")
+        fh.write("</body></html>")
+    print(f"[+] Wrote {html_out}")
+
+if __name__ == "__main__":
+    main()

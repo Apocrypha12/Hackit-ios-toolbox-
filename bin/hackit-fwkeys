@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""
+hackit-fwkeys -- Firmware key harvester + local key DB.
+
+Scrapes The Apple Wiki's per-device firmware key pages and builds a
+local SQLite database of known IMG3/IMG4 encryption keys (IVKey pairs)
+for iBSS/iBEC/LLB/iBoot/ramdisk/kernelcache etc.
+
+The Apple Wiki is public and CC-BY-SA. Data is community-contributed
+by researchers who've pulled the keys off actual devices using tools
+like ipwndfu, gaster, or on-device AES engine access.
+
+Subcommands:
+  update              Pull the latest key indexes from theapplewiki.com
+  device <product>    List all firmware key pages for a device
+  lookup <product> <build>
+                      Show the key set for a specific device+build
+  key <product> <build> <component>
+                      Show a specific component's IVKey (iBSS, iBEC, ...)
+  export-json         Dump the entire local DB as JSON
+
+Usage:
+  hackit-fwkeys update
+  hackit-fwkeys lookup iPad6,4 20H392        # your iPad iOS 16.7.16
+"""
+import argparse, json, re, sqlite3, sys, time
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+DB_PATH      = TOOLKIT_ROOT / "fwkeys" / "fwkeys.db"
+
+def http_get(url, timeout=30):
+    req = Request(url, headers={"User-Agent":"hackit-fwkeys/1.0"})
+    with urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8","ignore")
+
+def open_db():
+    DB_PATH.parent.mkdir(exist_ok=True)
+    c = sqlite3.connect(str(DB_PATH))
+    c.executescript("""
+        CREATE TABLE IF NOT EXISTS keys(
+            id INTEGER PRIMARY KEY,
+            product TEXT, build TEXT, ios TEXT, component TEXT,
+            key TEXT, iv TEXT, kbag TEXT, source_page TEXT,
+            UNIQUE(product,build,component));
+        CREATE INDEX IF NOT EXISTS idx_prod_build ON keys(product,build);
+    """)
+    return c
+
+DEVICE_PAGES = {
+    # Map product-type -> wiki page slug for firmware keys
+    "iPad2,1":"IPad_2", "iPad2,2":"IPad_2", "iPad2,3":"IPad_2",
+    "iPad3,1":"IPad_(3rd_generation)","iPad3,2":"IPad_(3rd_generation)","iPad3,3":"IPad_(3rd_generation)",
+    "iPad3,4":"IPad_(4th_generation)","iPad3,5":"IPad_(4th_generation)","iPad3,6":"IPad_(4th_generation)",
+    "iPad4,1":"IPad_Air","iPad4,2":"IPad_Air","iPad4,3":"IPad_Air",
+    "iPad4,4":"IPad_Mini_2","iPad4,5":"IPad_Mini_2","iPad4,6":"IPad_Mini_2",
+    "iPad4,7":"IPad_Mini_3","iPad4,8":"IPad_Mini_3","iPad4,9":"IPad_Mini_3",
+    "iPad5,1":"IPad_Mini_4","iPad5,2":"IPad_Mini_4",
+    "iPad5,3":"IPad_Air_2","iPad5,4":"IPad_Air_2",
+    "iPad6,3":"IPad_Pro_(9.7-inch)","iPad6,4":"IPad_Pro_(9.7-inch)",
+    "iPad6,7":"IPad_Pro_(12.9-inch)","iPad6,8":"IPad_Pro_(12.9-inch)",
+    "iPad6,11":"IPad_(5th_generation)","iPad6,12":"IPad_(5th_generation)",
+    "iPad7,1":"IPad_Pro_(12.9-inch,_2nd_generation)",
+    "iPad7,3":"IPad_Pro_(10.5-inch)","iPad7,4":"IPad_Pro_(10.5-inch)",
+    "iPad7,5":"IPad_(6th_generation)","iPad7,6":"IPad_(6th_generation)",
+    "iPad7,11":"IPad_(7th_generation)","iPad7,12":"IPad_(7th_generation)",
+    "iPhone6,1":"IPhone_5s","iPhone6,2":"IPhone_5s",
+    "iPhone7,1":"IPhone_6_Plus","iPhone7,2":"IPhone_6",
+    "iPhone8,1":"IPhone_6s","iPhone8,2":"IPhone_6s_Plus","iPhone8,4":"IPhone_SE_(1st_generation)",
+    "iPhone9,1":"IPhone_7","iPhone9,3":"IPhone_7",
+    "iPhone9,2":"IPhone_7_Plus","iPhone9,4":"IPhone_7_Plus",
+    "iPhone10,1":"IPhone_8","iPhone10,4":"IPhone_8",
+    "iPhone10,2":"IPhone_8_Plus","iPhone10,5":"IPhone_8_Plus",
+    "iPhone10,3":"IPhone_X","iPhone10,6":"IPhone_X",
+    "iPod7,1":"IPod_touch_(6th_generation)",
+    "iPod9,1":"IPod_touch_(7th_generation)",
+}
+
+BUILD_LINK_RE = re.compile(
+    r'href="/wiki/([^"]+_\d+[A-Z]\d+)"[^>]*>([\w.]+)\s*\(([\w.]+)\)</a>')
+
+def cmd_update(args):
+    """Walk every device page, find all per-build key subpages, harvest keys."""
+    c = open_db()
+    total = 0
+    devices = args.only_device.split(",") if args.only_device else list(DEVICE_PAGES.keys())
+    for product in devices:
+        page = DEVICE_PAGES.get(product)
+        if not page: continue
+        url = f"https://theapplewiki.com/wiki/Firmware/{page}"
+        try:
+            html = http_get(url)
+        except Exception as e:
+            print(f"[!] {product}: {e}"); continue
+        build_links = BUILD_LINK_RE.findall(html)
+        print(f"[*] {product} ({page}): {len(build_links)} builds")
+
+        for slug, ios, build in build_links:
+            try:
+                page_html = http_get(f"https://theapplewiki.com/wiki/{slug}")
+            except Exception: continue
+            # Look for key tables: rows like "iBSS ... IV=... Key=..."
+            for m in re.finditer(
+                r'<h[23][^>]*id="([^"]+)"[^>]*>.*?</h[23]>(.*?)(?=<h[23]|$)',
+                page_html, re.S):
+                comp = m.group(1)
+                block = m.group(2)
+                iv_m  = re.search(r'IV\s*[:=]?\s*<[^>]*>([0-9a-fA-F]{32})', block)
+                key_m = re.search(r'Key\s*[:=]?\s*<[^>]*>([0-9a-fA-F]{64})', block)
+                kbag_m= re.search(r'KBAG\s*[:=]?\s*<[^>]*>([0-9a-fA-F]{96,})', block)
+                if iv_m or key_m or kbag_m:
+                    try:
+                        c.execute(
+                            "INSERT OR REPLACE INTO keys(product,build,ios,"
+                            "component,key,iv,kbag,source_page) "
+                            "VALUES(?,?,?,?,?,?,?,?)",
+                            (product, build, ios, comp,
+                             key_m.group(1) if key_m else "",
+                             iv_m.group(1)  if iv_m  else "",
+                             kbag_m.group(1) if kbag_m else "",
+                             f"https://theapplewiki.com/wiki/{slug}"))
+                        total += 1
+                    except Exception: pass
+            time.sleep(0.5)   # be polite to the wiki
+        c.commit()
+    c.close()
+    print(f"\n[+] Stored {total} key rows in {DB_PATH}")
+
+def cmd_device(args):
+    c = open_db()
+    rows = c.execute("SELECT DISTINCT product,build,ios FROM keys WHERE product=? "
+                     "ORDER BY build", (args.product,)).fetchall()
+    for p, b, i in rows:
+        cnt = c.execute("SELECT COUNT(*) FROM keys WHERE product=? AND build=?",
+                        (p, b)).fetchone()[0]
+        print(f"  iOS {i:<10} build {b:<10} — {cnt} components")
+    c.close()
+
+def cmd_lookup(args):
+    c = open_db()
+    rows = c.execute("SELECT component,key,iv,kbag,source_page FROM keys "
+                     "WHERE product=? AND build=?",
+                     (args.product, args.build)).fetchall()
+    if not rows:
+        print(f"[-] No keys for {args.product} build {args.build}. Run 'update' first.")
+        return
+    print(f"=== {args.product} build {args.build} ===")
+    for comp, key, iv, kbag, src in rows:
+        print(f"\n[{comp}]")
+        if iv:  print(f"  IV:   {iv}")
+        if key: print(f"  Key:  {key}")
+        if kbag:print(f"  KBAG: {kbag[:96]}")
+    print(f"\n(source: {src})")
+    c.close()
+
+def cmd_key(args):
+    c = open_db()
+    r = c.execute("SELECT key,iv,kbag FROM keys "
+                  "WHERE product=? AND build=? AND component=?",
+                  (args.product, args.build, args.component)).fetchone()
+    if r: print(f"IV:  {r[1]}\nKey: {r[0]}\nKBAG:{r[2]}")
+    else: print(f"[-] not found (product={args.product} build={args.build} component={args.component})")
+    c.close()
+
+def cmd_export(args):
+    c = open_db()
+    rows = c.execute("SELECT * FROM keys").fetchall()
+    cols = [d[0] for d in c.description]
+    data = [dict(zip(cols,r)) for r in rows]
+    out = TOOLKIT_ROOT / "fwkeys" / "fwkeys.json"
+    out.write_text(json.dumps(data, indent=2))
+    print(f"[+] {len(data)} rows -> {out}")
+    c.close()
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-fwkeys")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("update")
+    p.add_argument("--only-device", help="Comma-separated ProductTypes")
+    p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("device"); p.add_argument("product"); p.set_defaults(fn=cmd_device)
+    p = sub.add_parser("lookup"); p.add_argument("product"); p.add_argument("build")
+    p.set_defaults(fn=cmd_lookup)
+    p = sub.add_parser("key"); p.add_argument("product"); p.add_argument("build")
+    p.add_argument("component"); p.set_defaults(fn=cmd_key)
+    sub.add_parser("export-json").set_defaults(fn=cmd_export)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

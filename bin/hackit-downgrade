@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""
+hackit-downgrade -- Downgrade iOS devices via downr1n.
+
+Wrapper for tethered iOS downgrades on Checkm8 devices (A9-A11).
+Supports iOS 13.4 through 15.x with proper IPSW files and SHSH blobs.
+
+Subcommands:
+  check     Verify downr1n prerequisites
+  downgrade Downgrade to specific iOS version
+  boot      Boot device (after downgrade)
+  info      Show compatible iOS versions
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).parent.parent
+DOWNR1N_SCRIPT = TOOLKIT_ROOT / "tools" / "reference" / "downr1n" / "downr1n.sh"
+IPSW_DIR = TOOLKIT_ROOT / "tools" / "reference" / "downr1n" / "ipsw"
+
+
+def cmd_check(args):
+    """Verify downr1n prerequisites."""
+    print("[*] Checking downr1n prerequisites:")
+    print("")
+
+    checks = {
+        "downr1n.sh": DOWNR1N_SCRIPT.exists(),
+        "IPSW directory": IPSW_DIR.exists(),
+        "libimobiledevice": _have_cmd("ideviceinfo"),
+        "futurerestore": _have_cmd("futurerestore"),
+        "ssh": _have_cmd("ssh"),
+    }
+
+    for check, status in checks.items():
+        marker = "✓" if status else "✗"
+        print(f"  {marker} {check}")
+
+    if all(checks.values()):
+        print("\n[+] All prerequisites met")
+        return 0
+    else:
+        print("\n[-] Some prerequisites missing")
+        return 1
+
+
+def cmd_downgrade(args):
+    """Downgrade device to specified iOS version."""
+    if not args.version:
+        print("[-] Usage: hackit-downgrade downgrade <version> [options]")
+        print("    Example: hackit-downgrade downgrade 14.3")
+        return 1
+
+    if not DOWNR1N_SCRIPT.exists():
+        print(f"[-] downr1n.sh not found at {DOWNR1N_SCRIPT}")
+        return 1
+
+    cmd = [str(DOWNR1N_SCRIPT), "--downgrade", args.version]
+
+    if args.taurine:
+        cmd.append("--taurine")
+
+    if args.dont_restore:
+        cmd.append("--dont-restore")
+
+    if args.key_server:
+        cmd.extend(["--keyServer", args.key_server])
+
+    if args.debug:
+        cmd.append("--debug")
+
+    print(f"[*] Downgrading to iOS {args.version}...")
+    print(f"[*] Command: {' '.join(cmd)}")
+    print("")
+
+    r = subprocess.run(cmd)
+    return r.returncode
+
+
+def cmd_boot(args):
+    """Boot device after downgrade."""
+    if not DOWNR1N_SCRIPT.exists():
+        print(f"[-] downr1n.sh not found at {DOWNR1N_SCRIPT}")
+        return 1
+
+    print("[*] Booting device...")
+    r = subprocess.run([str(DOWNR1N_SCRIPT), "--boot"])
+    return r.returncode
+
+
+def cmd_info(args):
+    """Show compatible iOS versions."""
+    print("[*] Downr1n compatible iOS versions:")
+    print("")
+    print("✓ iOS 15.x")
+    print("✓ iOS 14.x")
+    print("✓ iOS 13.4+")
+    print("")
+    print("Supported devices: A9, A9X, A10, A10X, A11 (Checkm8 exploitable)")
+    print("")
+    print("Requirements:")
+    print("  - IPSW file in: " + str(IPSW_DIR))
+    print("  - SHSH blobs for your device")
+    print("  - libimobiledevice tools")
+    print("  - futurerestore")
+    print("")
+    print("Usage:")
+    print(f"  1. Place IPSW in {IPSW_DIR}/")
+    print("  2. hackit-downgrade downgrade <version>")
+    print("  3. Follow prompts for device connection")
+    print("  4. hackit-downgrade boot  (after downgrade)")
+
+    return 0
+
+
+def _have_cmd(cmd):
+    """Check if command is available."""
+    import shutil
+    return shutil.which(cmd) is not None
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="hackit-downgrade",
+        description=__doc__
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("check", help="Verify prerequisites").set_defaults(fn=cmd_check)
+    sub.add_parser("info", help="Show compatible iOS versions").set_defaults(fn=cmd_info)
+
+    p = sub.add_parser("downgrade", help="Downgrade to iOS version")
+    p.add_argument("version", nargs="?", help="iOS version (e.g., 14.3)")
+    p.add_argument("--taurine", action="store_true", help="Use Taurine jailbreak")
+    p.add_argument("--dont-restore", action="store_true", help="Skip futurerestore")
+    p.add_argument("--key-server", help="Custom key server URL")
+    p.add_argument("--debug", action="store_true", help="Debug output")
+    p.set_defaults(fn=cmd_downgrade)
+
+    p = sub.add_parser("boot", help="Boot device after downgrade")
+    p.set_defaults(fn=cmd_boot)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

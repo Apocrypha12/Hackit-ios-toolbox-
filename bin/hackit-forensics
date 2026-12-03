@@ -1,0 +1,1160 @@
+#!/usr/bin/env python3
+"""
+hackit-forensics -- Forensic extraction from an idevicebackup2 backup.
+
+Reads an unencrypted iOS backup (produced by `hackit backup` /
+idevicebackup2) and extracts human-readable artifacts:
+
+  - Device info      (device_info.json)
+  - Contacts         (contacts.csv)
+  - Messages         (messages.html + messages.csv)  SMS + iMessage
+  - Call history     (calls.csv)
+  - Notes            (notes.txt)
+  - Safari history   (safari_history.csv)
+  - Safari bookmarks (safari_bookmarks.csv)
+  - Installed apps   (apps.csv)
+  - Photos metadata  (photos.csv)   -- names + timestamps + geotags
+  - Voicemails       (voicemails.csv)
+  - Reminders        (reminders.csv)
+  - Calendar events  (calendar.csv)
+  - Wi-Fi networks   (wifi.csv)
+  - Health steps     (health_steps.csv)   if available
+  - Location cache   (locations.csv)      if available
+  - Report           (report.html)        index page linking to everything
+
+Only pure Python + stdlib -- no external deps. Works on any Linux with
+Python 3.8+.
+
+Usage:
+  hackit-forensics <backup_dir> [--out DIR] [--include-deleted]
+
+  backup_dir is idevicebackup2 output -- typically ./backups/<UDID>/
+"""
+
+from __future__ import annotations
+import argparse, csv, datetime, html, json, os, plistlib, shutil, sqlite3, sys
+from pathlib import Path
+
+# --- iOS-epoch conversion (2001-01-01) ---
+IOS_EPOCH = datetime.datetime(2001, 1, 1, tzinfo=datetime.timezone.utc)
+UNIX_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+def ios_ts(v):
+    """iOS 'Mac' epoch seconds or ns -> ISO datetime string, or '' on error."""
+    if v is None or v == 0: return ""
+    try:
+        v = float(v)
+        # SMS timestamps switched from seconds to ns around iOS 8; auto-detect
+        if v > 1e11: v /= 1e9
+        return (IOS_EPOCH + datetime.timedelta(seconds=v)).isoformat(timespec="seconds")
+    except Exception:
+        return str(v)
+
+def unix_ts(v):
+    if v is None or v == 0: return ""
+    try:
+        v = float(v)
+        if v > 1e11: v /= 1000
+        return (UNIX_EPOCH + datetime.timedelta(seconds=v)).isoformat(timespec="seconds")
+    except Exception:
+        return str(v)
+
+# --- Backup file -> physical path mapping via Manifest.db ---
+class ManifestDB:
+    """iOS backups store files with hashed names. Manifest.db maps
+    domain+relativePath -> fileID (SHA1). fileID's physical path is
+    <backup>/<fileID[:2]>/<fileID>."""
+    def __init__(self, backup_dir: Path, cache_dir: Path | None = None):
+        self.backup = backup_dir
+        self.cache = cache_dir
+        if self.cache:
+            self.cache.mkdir(parents=True, exist_ok=True)
+        self.db_path = backup_dir / "Manifest.db"
+        if not self.db_path.exists():
+            raise FileNotFoundError(f"Manifest.db not found in {backup_dir}. "
+                "Is this an unencrypted iOS backup?")
+        # iOS 10 backups can leave the SQLite header in WAL mode without a
+        # physically adjacent WAL file. Immutable mode prevents SQLite from
+        # attempting journal recovery against protected source evidence.
+        self.conn = sqlite3.connect(
+            f"file:{self.db_path}?mode=ro&immutable=1", uri=True)
+
+    def _physical(self, file_id: str):
+        path = self.backup / file_id[:2] / file_id
+        return path if path.exists() else None
+
+    def _mapped_file(self, domain: str, relative_path: str):
+        row = self.conn.execute(
+            "SELECT fileID FROM Files WHERE domain=? AND relativePath=?",
+            (domain, relative_path)).fetchone()
+        return self._physical(row[0]) if row else None
+
+    def _materialize_database(self, source: Path, file_id: str,
+                              domain: str, relative_path: str):
+        """Build a writable parser copy with logically adjacent WAL/SHM.
+
+        iOS backups hash every file independently, so ``sms.db-wal`` is not
+        physically next to ``sms.db``. SQLite needs those sidecars beside a
+        writable working copy to replay committed WAL frames without touching
+        immutable source evidence.
+        """
+        if not self.cache:
+            return source
+        try:
+            with source.open("rb") as handle:
+                if handle.read(16) != b"SQLite format 3\x00":
+                    return source
+        except OSError:
+            return source
+        target = self.cache / f"{file_id}.sqlite"
+        if not target.exists():
+            shutil.copy2(source, target)
+            target.chmod(0o600)
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = self._mapped_file(domain, relative_path + suffix)
+                if sidecar:
+                    shutil.copy2(sidecar, Path(str(target) + suffix))
+        return target
+
+    def find(self, domain: str, relative_path: str):
+        cur = self.conn.execute(
+            "SELECT fileID FROM Files WHERE domain=? AND relativePath=?",
+            (domain, relative_path))
+        r = cur.fetchone()
+        if not r: return None
+        fid = r[0]
+        p = self._physical(fid)
+        return self._materialize_database(p, fid, domain, relative_path) if p else None
+
+    def find_like(self, domain_like: str, path_like: str):
+        cur = self.conn.execute(
+            "SELECT fileID, domain, relativePath FROM Files "
+            "WHERE domain LIKE ? AND relativePath LIKE ?",
+            (domain_like, path_like))
+        for fid, domain, rp in cur.fetchall():
+            p = self._physical(fid)
+            if p:
+                yield self._materialize_database(p, fid, domain, rp), rp
+
+    def close(self): self.conn.close()
+
+# --- Extractors ---
+class Extractor:
+    def __init__(self, backup_dir, out_dir):
+        self.backup = backup_dir
+        self.out = out_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest = ManifestDB(backup_dir, out_dir / ".dbcache")
+        self.summary = {}
+
+    def close(self): self.manifest.close()
+
+    def write_csv(self, name, header, rows):
+        f = self.out / name
+        with f.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh); w.writerow(header); w.writerows(rows)
+        self.summary[name] = len(rows)
+        print(f"  [+] {name:30} {len(rows)} rows")
+
+    def write_json(self, name, data):
+        (self.out / name).write_text(json.dumps(data, indent=2, default=str))
+        self.summary[name] = 1
+        print(f"  [+] {name}")
+
+    # ---- Device info ----
+    def extract_device_info(self):
+        info_plist = self.backup / "Info.plist"
+        manifest_plist = self.backup / "Manifest.plist"
+        status_plist = self.backup / "Status.plist"
+        combined = {}
+        for name, p in [("Info", info_plist),
+                        ("Manifest", manifest_plist),
+                        ("Status", status_plist)]:
+            if p.exists():
+                try:
+                    with p.open("rb") as fh:
+                        d = plistlib.load(fh)
+                    # Drop huge binary blobs
+                    d = {k: v for k, v in d.items()
+                         if not isinstance(v, (bytes, bytearray)) and k != "Files"}
+                    combined[name] = d
+                except Exception as e:
+                    combined[name] = {"_error": str(e)}
+        self.write_json("device_info.json", combined)
+
+    # ---- SQLite helper ----
+    def _query(self, dbpath: Path, sql: str):
+        try:
+            c = sqlite3.connect(f"file:{dbpath}?mode=ro", uri=True)
+            cur = c.execute(sql)
+            rows = cur.fetchall()
+            c.close(); return rows
+        except Exception as e:
+            print(f"    [warn] {dbpath.name}: {e}"); return []
+
+    # ---- Contacts ----
+    def extract_contacts(self):
+        p = self.manifest.find("HomeDomain",
+              "Library/AddressBook/AddressBook.sqlitedb")
+        if not p: return
+        rows = self._query(p, """
+            SELECT ROWID,
+                COALESCE(First,''), COALESCE(Last,''),
+                COALESCE(Organization,''), CreationDate, ModificationDate
+            FROM ABPerson ORDER BY Last, First""")
+        # Add phone numbers per contact
+        numbers = {}
+        for r in self._query(p, """
+                SELECT record_id, value FROM ABMultiValue
+                WHERE property=3"""):  # 3 = phone
+            numbers.setdefault(r[0], []).append(r[1])
+        emails = {}
+        for r in self._query(p, """
+                SELECT record_id, value FROM ABMultiValue
+                WHERE property=4"""):
+            emails.setdefault(r[0], []).append(r[1])
+        out = []
+        for rid, first, last, org, cdate, mdate in rows:
+            out.append([rid, first, last, org,
+                        "; ".join(numbers.get(rid, [])),
+                        "; ".join(emails.get(rid, [])),
+                        ios_ts(cdate), ios_ts(mdate)])
+        self.write_csv("contacts.csv",
+                       ["id","first","last","organization","phones","emails",
+                        "created","modified"], out)
+
+    # ---- Call history ----
+    def extract_calls(self):
+        # iOS 8+ uses CallHistory.storedata (Core Data)
+        p = self.manifest.find("HomeDomain",
+              "Library/CallHistoryDB/CallHistory.storedata")
+        if not p: return
+        rows = self._query(p, """
+            SELECT ZDATE, ZADDRESS, ZDURATION, ZORIGINATED, ZANSWERED, ZCALLTYPE
+            FROM ZCALLRECORD ORDER BY ZDATE DESC""")
+        out = []
+        for zdate, addr, dur, orig, ans, ctype in rows:
+            direction = "outgoing" if orig else "incoming"
+            answered = "yes" if ans else "no"
+            call_type = {0: "audio", 1: "video", 8: "facetime-audio",
+                         16: "facetime-video"}.get(ctype, str(ctype))
+            out.append([ios_ts(zdate), addr, dur, direction, answered, call_type])
+        self.write_csv("calls.csv",
+                       ["date","address","duration_sec","direction","answered",
+                        "call_type"], out)
+
+    # ---- Messages (SMS + iMessage) ----
+    def extract_messages(self):
+        p = self.manifest.find("HomeDomain", "Library/SMS/sms.db")
+        if not p: return
+        rows = self._query(p, """
+            SELECT m.ROWID, m.date, h.id, m.text, m.is_from_me, m.service,
+                   c.chat_identifier, c.display_name
+            FROM message m
+              LEFT JOIN handle h ON m.handle_id = h.ROWID
+              LEFT JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+              LEFT JOIN chat c ON cmj.chat_id = c.ROWID
+            ORDER BY m.date""")
+        out = []
+        for mid, mdate, h_id, text, is_me, svc, chat_id, display in rows:
+            out.append([mid, ios_ts(mdate), h_id or chat_id or "?",
+                        display or chat_id or "",
+                        "me" if is_me else "them",
+                        svc or "", (text or "").replace("\n", " ")])
+        self.write_csv("messages.csv",
+                       ["id","date","contact","chat","from","service","text"], out)
+
+        # HTML view for readability
+        html_out = ["<html><head><meta charset='utf-8'>",
+                    "<style>",
+                    "body{font-family:sans-serif;max-width:900px;margin:20px auto;}",
+                    ".me{background:#0084ff;color:white;text-align:right;}",
+                    ".them{background:#e6e6eb;color:black;}",
+                    ".msg{display:inline-block;max-width:70%;padding:6px 10px;"
+                    "border-radius:12px;margin:2px 0;}",
+                    ".row{margin:6px 0;}",".me-row{text-align:right;}",
+                    ".ts{font-size:10px;color:#888;}",
+                    "</style></head><body>"]
+        html_out.append(f"<h1>Messages ({len(out)} total)</h1>")
+        current_chat = None
+        for _, date, contact, chat, sender, svc, text in out[-2000:]:  # last 2000
+            chat_label = chat or contact
+            if chat_label != current_chat:
+                html_out.append(f"<h3>{html.escape(chat_label)}</h3>")
+                current_chat = chat_label
+            css = "me" if sender == "me" else "them"
+            row_css = "me-row" if sender == "me" else ""
+            html_out.append(
+                f"<div class='row {row_css}'>"
+                f"<div class='msg {css}'>{html.escape(text)}</div>"
+                f"<div class='ts'>{date}</div></div>")
+        html_out.append("</body></html>")
+        (self.out / "messages.html").write_text("\n".join(html_out))
+        print(f"  [+] messages.html                 rendered ({min(len(out),2000)} shown)")
+
+    # ---- Notes ----
+    def extract_notes(self):
+        # Legacy notes.sqlite
+        p = self.manifest.find("HomeDomain", "Library/Notes/notes.sqlite")
+        collected = []
+        if p:
+            for title, body, cdate, mdate in self._query(p, """
+                    SELECT ZTITLE, ZSUMMARY, ZCREATIONDATE, ZMODIFICATIONDATE
+                    FROM ZNOTE"""):
+                collected.append((ios_ts(cdate), ios_ts(mdate),
+                                  title or "", body or ""))
+        # Modern NotesStore.sqlite (iOS 9+)
+        p2 = self.manifest.find("AppDomainGroup-group.com.apple.notes",
+              "NoteStore.sqlite")
+        if p2:
+            for title, cdate, mdate in self._query(p2, """
+                    SELECT ZTITLE1, ZCREATIONDATE1, ZMODIFICATIONDATE1
+                    FROM ZICCLOUDSYNCINGOBJECT
+                    WHERE ZTITLE1 IS NOT NULL"""):
+                collected.append((ios_ts(cdate), ios_ts(mdate),
+                                  title or "", "(body in ZNOTEDATA blob, not extracted)"))
+        if not collected: return
+        text = "\n\n".join(
+            f"--- {t}   (created {c}, modified {m}) ---\n{b}"
+            for c, m, t, b in collected)
+        (self.out / "notes.txt").write_text(text)
+        self.summary["notes.txt"] = len(collected)
+        print(f"  [+] notes.txt                     {len(collected)} notes")
+
+    # ---- Safari history & bookmarks ----
+    def extract_safari(self):
+        h = self.manifest.find("AppDomain-com.apple.mobilesafari",
+              "Library/Safari/History.db")
+        if h:
+            rows = self._query(h, """
+                SELECT hi.url, COALESCE(hi.title,''),
+                       hv.visit_time, hi.visit_count
+                FROM history_items hi
+                JOIN history_visits hv ON hi.id = hv.history_item
+                ORDER BY hv.visit_time DESC""")
+            out = [[ios_ts(vt), url, title, count]
+                   for url, title, vt, count in rows]
+            self.write_csv("safari_history.csv",
+                           ["visit_date","url","title","visit_count"], out)
+        b = self.manifest.find("AppDomain-com.apple.mobilesafari",
+              "Library/Safari/Bookmarks.db")
+        if b:
+            rows = self._query(b, """
+                SELECT title, url FROM bookmarks WHERE type=0""")
+            self.write_csv("safari_bookmarks.csv", ["title","url"], rows)
+
+    # ---- Installed apps ----
+    def extract_apps(self):
+        info_plist = self.backup / "Info.plist"
+        if not info_plist.exists(): return
+        try:
+            with info_plist.open("rb") as f:
+                d = plistlib.load(f)
+        except Exception: return
+        apps = d.get("Applications", {})
+        out = []
+        for bundle, meta in apps.items():
+            out.append([bundle,
+                        meta.get("CFBundleName", ""),
+                        meta.get("CFBundleVersion", ""),
+                        meta.get("CFBundleShortVersionString", ""),
+                        meta.get("ContainerContentClass", "")])
+        self.write_csv("apps.csv",
+                       ["bundle_id","name","version","short_version","container"],
+                       sorted(out, key=lambda r: r[0].lower()))
+
+    # ---- Photos metadata ----
+    def extract_photos(self):
+        p = self.manifest.find("CameraRollDomain",
+              "Media/PhotoData/Photos.sqlite")
+        if not p: return
+        rows = self._query(p, """
+            SELECT ZFILENAME, ZDATECREATED, ZLATITUDE, ZLONGITUDE, ZWIDTH, ZHEIGHT
+            FROM ZGENERICASSET
+            ORDER BY ZDATECREATED""")
+        out = []
+        for fname, cdate, lat, lon, w, h in rows:
+            out.append([fname, ios_ts(cdate),
+                        lat if lat and abs(lat) < 90 else "",
+                        lon if lon and abs(lon) < 180 else "",
+                        w, h])
+        self.write_csv("photos.csv",
+                       ["filename","created","lat","lon","width","height"], out)
+
+    # ---- Voicemails ----
+    def extract_voicemails(self):
+        p = self.manifest.find("HomeDomain",
+              "Library/Voicemail/voicemail.db")
+        if not p: return
+        rows = self._query(p, """
+            SELECT ROWID, sender, date, duration, callback_num, flags
+            FROM voicemail ORDER BY date DESC""")
+        out = [[r[0], r[1], unix_ts(r[2]), r[3], r[4] or "", r[5]]
+               for r in rows]
+        self.write_csv("voicemails.csv",
+                       ["id","sender","date","duration_sec","callback","flags"], out)
+
+    # ---- Reminders ----
+    def extract_reminders(self):
+        p = self.manifest.find("AppDomainGroup-group.com.apple.reminders",
+              "Container_v1/Stores/Data-local.sqlite")
+        if not p: return
+        rows = self._query(p, """
+            SELECT ZTITLE, ZCREATIONDATE, ZDUEDATE, ZCOMPLETED
+            FROM ZREMCDOBJECT WHERE ZTITLE IS NOT NULL""")
+        out = [[t or "", ios_ts(c), ios_ts(d), "yes" if done else "no"]
+               for t, c, d, done in rows]
+        self.write_csv("reminders.csv",
+                       ["title","created","due","completed"], out)
+
+    # ---- Calendar ----
+    def extract_calendar(self):
+        p = self.manifest.find("HomeDomain",
+              "Library/Calendar/Calendar.sqlitedb")
+        if not p: return
+        rows = self._query(p, """
+            SELECT summary, start_date, end_date, location
+            FROM CalendarItem
+            WHERE summary IS NOT NULL
+            ORDER BY start_date""")
+        out = [[s or "", ios_ts(sd), ios_ts(ed), l or ""]
+               for s, sd, ed, l in rows]
+        self.write_csv("calendar.csv",
+                       ["summary","start","end","location"], out)
+
+    # ---- WhatsApp ----
+    def extract_whatsapp(self):
+        # WhatsApp stores messages in ChatStorage.sqlite under the shared group
+        p = self.manifest.find(
+            "AppDomainGroup-group.net.whatsapp.WhatsApp.shared",
+            "ChatStorage.sqlite")
+        if not p:
+            return
+        # Messages: ZWAMESSAGE joined with ZWACHATSESSION for contact info
+        msgs = self._query(p, """
+            SELECT m.Z_PK, m.ZMESSAGEDATE, m.ZFROMJID, m.ZTOJID,
+                   m.ZTEXT, m.ZMESSAGETYPE, m.ZISFROMME,
+                   cs.ZPARTNERNAME, cs.ZCONTACTJID
+            FROM ZWAMESSAGE m
+              LEFT JOIN ZWACHATSESSION cs ON m.ZCHATSESSION = cs.Z_PK
+            ORDER BY m.ZMESSAGEDATE""")
+        types = {0: "text", 1: "image", 2: "video", 3: "voice",
+                 4: "contact", 5: "location", 8: "document",
+                 10: "status", 11: "gif", 15: "sticker"}
+        out = []
+        for pk, mdate, frm, to, text, mt, is_me, partner, cjid in msgs:
+            out.append([pk, ios_ts(mdate),
+                        partner or cjid or frm or to or "?",
+                        "me" if is_me else "them",
+                        types.get(mt, str(mt)),
+                        (text or "").replace("\n", " ")])
+        self.write_csv("whatsapp_messages.csv",
+                       ["id","date","chat","from","type","text"], out)
+
+        # WhatsApp contacts
+        contacts = self._query(p, """
+            SELECT ZWAFULLNAME, ZWHATSAPPID, ZABOUTTEXT
+            FROM ZWAADDRESSBOOKCONTACT
+            WHERE ZWHATSAPPID IS NOT NULL""")
+        c_out = [[name or "", wid or "", about or ""]
+                 for name, wid, about in contacts]
+        if c_out:
+            self.write_csv("whatsapp_contacts.csv",
+                           ["name","whatsapp_id","status"], c_out)
+
+    # ---- WhatsApp media ----
+    def extract_whatsapp_media(self):
+        """WhatsApp media (images, voice notes, videos, documents) live in
+        the Message/Media/ subtree under the WhatsApp shared group.
+        Copy them into forensics/<name>/whatsapp_media/ by original filename."""
+        media_dir = self.out / "whatsapp_media"
+        found = 0
+        for p, rp in self.manifest.find_like(
+                "AppDomainGroup-group.net.whatsapp.WhatsApp.shared",
+                "Message/Media/%"):
+            if not p.is_file() or p.stat().st_size < 100: continue
+            if found == 0: media_dir.mkdir(exist_ok=True)
+            dst = media_dir / Path(rp).name
+            try:
+                import shutil
+                shutil.copy2(p, dst)
+                found += 1
+            except Exception: continue
+        if found:
+            self.summary[f"whatsapp_media/ ({found} files)"] = found
+            print(f"  [+] whatsapp_media/                {found} attachments")
+
+    # ---- Signal ----
+    def extract_signal(self):
+        # Signal database is SQLCipher-encrypted; the key lives in the iOS keychain.
+        # Backup contains the encrypted DB but no key without jailbreak+keychain.
+        p = self.manifest.find(
+            "AppDomainGroup-group.org.whispersystems.signal.group",
+            "Signal.sqlite")
+        found_something = False
+        if p:
+            found_something = True
+            # Attempt to read -- will fail because SQLCipher, but capture the
+            # attempt cleanly and note the requirement
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                cur = c.execute("SELECT name FROM sqlite_master LIMIT 1")
+                cur.fetchone()
+                c.close()
+                encrypted = False
+            except sqlite3.DatabaseError:
+                encrypted = True
+            note = (
+                "Signal database found at:\n"
+                f"  {p}\n\n"
+                "Status: " +
+                ("READABLE (unusual -- verify Signal version)" if not encrypted
+                 else "SQLCipher-ENCRYPTED (expected).\n\n"
+                 "Signal's SQLite database is encrypted with a key stored in the iOS\n"
+                 "keychain (kSecClassGenericPassword, service='org.whispersystems.signal.messages').\n"
+                 "To decrypt you need to:\n"
+                 "  1. Jailbreak the device (hackit jailbreak)\n"
+                 "  2. Extract the keychain (option 7 -> upcoming hackit-keychain)\n"
+                 "  3. Pull key from 'SignalDatabaseKey' entry\n"
+                 "  4. Run: sqlcipher Signal.sqlite -> PRAGMA key='...';\n\n"
+                 "This is by design -- Signal is E2E-encrypted, at-rest included."))
+            (self.out / "signal_status.txt").write_text(note)
+            self.summary["signal_status.txt"] = 1
+            print(f"  [+] signal_status.txt             encrypted DB noted")
+
+        # Extract Signal call history if legacy plaintext present (older versions)
+        p2 = self.manifest.find(
+            "AppDomainGroup-group.org.whispersystems.signal.group",
+            "Signal.plist")
+        if p2 and found_something is False:
+            try:
+                with p2.open("rb") as fh: plistlib.load(fh)
+                print(f"  [+] signal metadata found (plaintext plist)")
+            except Exception: pass
+
+    # ---- Telegram ----
+    def extract_telegram(self):
+        # Telegram stores data in AppDomain-ph.telegra.Telegraph
+        # Documents/tgdata.db (older) or various *_stored.db files
+        candidates = list(self.manifest.find_like(
+            "AppDomain-ph.telegra.Telegraph", "%.db"))
+        if not candidates:
+            return
+        found_msgs = False
+        for path, rel in candidates:
+            # Check if the DB has a 'messages' or 't_messages' table
+            try:
+                c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                # Older tgdata.db had 'messages' table
+                if "messages_v2" in tables or "messages" in tables:
+                    tbl = "messages_v2" if "messages_v2" in tables else "messages"
+                    cols = [r[1] for r in c.execute(f"PRAGMA table_info({tbl})")]
+                    date_col = next((k for k in ("date","mid","message_id") if k in cols), None)
+                    text_col = next((k for k in ("text","message","body") if k in cols), None)
+                    from_col = next((k for k in ("from_id","from","authorId") if k in cols), None)
+                    peer_col = next((k for k in ("cid","peer_id","peer") if k in cols), None)
+                    if text_col:
+                        sql = (f"SELECT {date_col or 'NULL'}, {peer_col or 'NULL'}, "
+                               f"{from_col or 'NULL'}, {text_col} FROM {tbl} "
+                               f"WHERE {text_col} IS NOT NULL LIMIT 50000")
+                        rows = list(c.execute(sql))
+                        out = [[unix_ts(d) if isinstance(d,(int,float)) else "",
+                                p_, f_, (t or "").replace("\n", " ")]
+                               for d, p_, f_, t in rows]
+                        self.write_csv("telegram_messages.csv",
+                                       ["date","peer","from","text"], out)
+                        found_msgs = True
+                c.close()
+                if found_msgs: break
+            except Exception as e:
+                continue
+        if not found_msgs:
+            # Note the DBs we did find so user can inspect manually
+            paths = "\n".join(f"  {rp}  ->  {p_}" for p_, rp in candidates[:20])
+            (self.out / "telegram_databases.txt").write_text(
+                "Telegram databases found in backup (schemas vary by app version;\n"
+                "no automatic parser matched -- open manually with `sqlite3 <path>`):\n\n"
+                + paths)
+            self.summary["telegram_databases.txt"] = len(candidates)
+            print(f"  [+] telegram_databases.txt        {len(candidates)} DB paths listed")
+
+    # ---- Deleted content recovery (WAL + free pages) ----
+    def extract_deleted(self):
+        """SQLite deletes rows by marking pages free; content survives until
+        VACUUM. WAL journals contain uncommitted pre-images. This scans both
+        for text strings from key databases."""
+        import re as _re
+        targets = [
+            ("SMS/iMessage",     "HomeDomain",
+             "Library/SMS/sms.db"),
+            ("WhatsApp",          "AppDomainGroup-group.net.whatsapp.WhatsApp.shared",
+             "ChatStorage.sqlite"),
+            ("Contacts",          "HomeDomain",
+             "Library/AddressBook/AddressBook.sqlitedb"),
+            ("Call history",      "HomeDomain",
+             "Library/CallHistoryDB/CallHistory.storedata"),
+            ("Notes (modern)",    "AppDomainGroup-group.com.apple.notes",
+             "NoteStore.sqlite"),
+        ]
+        recovered = []
+        for label, domain, rel in targets:
+            p = self.manifest.find(domain, rel)
+            if not p: continue
+            # Scan main DB + WAL + shm for printable strings > 20 chars
+            for suffix in ("", "-wal", "-shm"):
+                sp = Path(str(p) + suffix)
+                if not sp.exists(): continue
+                try:
+                    data = sp.read_bytes()
+                except Exception: continue
+                # ASCII/UTF-8 printable runs
+                for m in _re.finditer(rb'[\x20-\x7e]{25,}', data):
+                    s = m.group().decode('utf-8', 'ignore')
+                    # Skip obvious binary/hex noise
+                    if s.count(' ') < 3 and len(set(s)) < 8: continue
+                    recovered.append([label, sp.name, s[:500]])
+                # UTF-16LE (iOS uses this for a lot of message content)
+                for m in _re.finditer(
+                        rb'(?:[\x20-\x7e]\x00){20,}', data):
+                    try:
+                        s = m.group().decode('utf-16-le', 'ignore')
+                        if len(s) >= 20:
+                            recovered.append([label, sp.name+"[utf16]", s[:500]])
+                    except Exception: pass
+        if recovered:
+            # Dedupe (many hits repeat)
+            seen = set(); dedup = []
+            for row in recovered:
+                key = (row[0], row[2])
+                if key in seen: continue
+                seen.add(key); dedup.append(row)
+            self.write_csv("deleted_content_fragments.csv",
+                           ["source_db","file","text_fragment"], dedup)
+            print(f"      (from WAL journals + free-page scans; false positives expected)")
+
+    # ---- Location cache (cell towers, wifi APs, routined) ----
+    def extract_locations(self):
+        """iOS caches location fixes from cell towers, WiFi APs, and
+        harvested significant-location visits. Multiple DBs across iOS versions."""
+        rows_out = []
+        # Legacy consolidated.db (iOS 4-7 mostly, but sometimes still present)
+        for label, domain, rel, sql in [
+            ("cell_tower", "RootDomain",
+             "Library/Caches/locationd/consolidated.db",
+             "SELECT MCC, MNC, LAC, CI, Latitude, Longitude, HorizontalAccuracy, Timestamp "
+             "FROM CellLocation ORDER BY Timestamp DESC"),
+            ("wifi_ap", "RootDomain",
+             "Library/Caches/locationd/consolidated.db",
+             "SELECT MAC, Latitude, Longitude, HorizontalAccuracy, Timestamp "
+             "FROM WifiLocation ORDER BY Timestamp DESC"),
+            ("cell_tower_encA", "RootDomain",
+             "Library/Caches/locationd/cache_encryptedA.db",
+             "SELECT MCC, MNC, LAC, CI, Latitude, Longitude, HorizontalAccuracy, Timestamp "
+             "FROM CellLocation ORDER BY Timestamp DESC"),
+            ("wifi_ap_encA", "RootDomain",
+             "Library/Caches/locationd/cache_encryptedA.db",
+             "SELECT MAC, Latitude, Longitude, HorizontalAccuracy, Timestamp "
+             "FROM WifiLocation ORDER BY Timestamp DESC"),
+        ]:
+            p = self.manifest.find(domain, rel)
+            if not p: continue
+            for r in self._query(p, sql):
+                rows_out.append([label] + list(r) + [ios_ts(r[-1])])
+        if rows_out:
+            # Detect header width from first row
+            self.write_csv("locations_cache.csv",
+                ["source","f1","f2","f3","f4","lat","lon","accuracy_m","ts_raw","ts_iso"],
+                rows_out)
+
+        # routined significant locations (iOS 8+)
+        r = self.manifest.find("RootDomain",
+              "Library/Caches/com.apple.routined/Cache.sqlite")
+        if not r:
+            r = self.manifest.find("RootDomain",
+                  "Library/Caches/com.apple.routined/Local.sqlite")
+        if r:
+            # Schema varies; scrape what we can
+            try:
+                c = sqlite3.connect(f"file:{r}?mode=ro", uri=True)
+                tables = [t[0] for t in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                sig = []
+                for t in tables:
+                    if "visit" in t.lower() or "location" in t.lower():
+                        try:
+                            cols = [x[1] for x in c.execute(f"PRAGMA table_info({t})")]
+                            rows = c.execute(f"SELECT * FROM {t} LIMIT 5000").fetchall()
+                            for row in rows:
+                                sig.append([t] + [str(x)[:100] for x in row])
+                        except Exception: pass
+                c.close()
+                if sig:
+                    self.write_csv("routined_significant_locations.csv",
+                                   ["table"] + [f"col{i}" for i in range(len(sig[0])-1)],
+                                   sig)
+            except Exception as e:
+                print(f"    [warn] routined: {e}")
+
+        # Frequent Locations (older iOS) -- StateModel*.archive
+        for p, rp in self.manifest.find_like("RootDomain",
+                                             "%/StateModel%.archive"):
+            print(f"      Found frequent-locations archive: {rp} (binary plist, "
+                  "not auto-parsed)")
+
+    # ---- Health steps (if HealthKit backed up) ----
+    def extract_health(self):
+        p = self.manifest.find("HealthDomain",
+              "Health/healthdb_secure.sqlite")
+        if not p: return
+        rows = self._query(p, """
+            SELECT ZTYPE, ZSTARTDATE, ZENDDATE, ZQUANTITY
+            FROM ZOBJECT
+            WHERE ZTYPE = 7  -- HKQuantityTypeIdentifierStepCount
+            ORDER BY ZSTARTDATE DESC LIMIT 20000""")
+        if not rows: return
+        out = [[ios_ts(sd), ios_ts(ed), q]
+               for _, sd, ed, q in rows]
+        self.write_csv("health_steps.csv", ["start","end","steps"], out)
+
+    # ---- Snapchat ----
+    def extract_snapchat(self):
+        # Snapchat's arroyo.db (messages) and main.db (metadata)
+        for label, dbfile in [("snap_messages","arroyo.db"),
+                              ("snap_main","main.db")]:
+            for p, rp in self.manifest.find_like(
+                    "AppDomain-com.toyopagroup.picaboo", f"%{dbfile}"):
+                try:
+                    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                    tables = [r[0] for r in c.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")]
+                    if "conversation_message" in tables:
+                        rows = c.execute(
+                            "SELECT conversation_id, sender_id, created_timestamp, "
+                            "content_type, message_content FROM conversation_message "
+                            "ORDER BY created_timestamp DESC LIMIT 50000").fetchall()
+                        self.write_csv(f"{label}.csv",
+                            ["chat","sender","ts","type","content_hex"],
+                            [[a,b,unix_ts(c_),d,(e.hex()[:200] if isinstance(e,bytes) else str(e))]
+                             for a,b,c_,d,e in rows])
+                    if "Friend" in tables:
+                        rows = c.execute(
+                            "SELECT username, displayName, addedTimestamp "
+                            "FROM Friend LIMIT 5000").fetchall()
+                        self.write_csv("snap_friends.csv",
+                            ["username","display_name","added"],
+                            [[a,b,unix_ts(c_)] for a,b,c_ in rows])
+                    c.close()
+                    break
+                except Exception: continue
+
+    # ---- Instagram ----
+    def extract_instagram(self):
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.burbn.instagram", "%direct%.db"):
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                if "messages" in tables:
+                    cols = [x[1] for x in c.execute("PRAGMA table_info(messages)")]
+                    date_col = next((x for x in ("timestamp","created_at","date")
+                                     if x in cols), None)
+                    txt_col = next((x for x in ("text","content","message")
+                                    if x in cols), None)
+                    if txt_col:
+                        sql = (f"SELECT {date_col or 'NULL'}, thread_id, user_id, "
+                               f"{txt_col} FROM messages LIMIT 50000")
+                        rows = c.execute(sql).fetchall()
+                        self.write_csv("instagram_dms.csv",
+                            ["ts","thread","user","text"],
+                            [[unix_ts(a) if a else "",b,c_,d] for a,b,c_,d in rows])
+                c.close()
+                break
+            except Exception: continue
+        # Login history from prefs
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.burbn.instagram", "%.plist"):
+            try:
+                with p.open("rb") as fh: d = plistlib.load(fh)
+                if isinstance(d, dict) and "loginHistory" in d:
+                    (self.out / "instagram_logins.txt").write_text(
+                        json.dumps(d["loginHistory"], indent=2, default=str))
+                    self.summary["instagram_logins.txt"] = 1
+                    break
+            except Exception: continue
+
+    # ---- Facebook Messenger ----
+    def extract_fbmessenger(self):
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.facebook.Messenger", "%.db"):
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                if "messages" in tables or "msys_messages" in tables:
+                    tbl = "msys_messages" if "msys_messages" in tables else "messages"
+                    cols = [x[1] for x in c.execute(f"PRAGMA table_info({tbl})")]
+                    ts_col = next((x for x in cols if "timestamp" in x.lower() or x.lower()=="date"), None)
+                    txt_col = next((x for x in cols if x.lower() in ("text","body","content","message_text")), None)
+                    if ts_col and txt_col:
+                        rows = c.execute(
+                            f"SELECT {ts_col},{txt_col} FROM {tbl} LIMIT 50000").fetchall()
+                        self.write_csv("fbmessenger.csv", ["ts","text"],
+                            [[unix_ts(a),b] for a,b in rows])
+                        c.close(); break
+                c.close()
+            except Exception: continue
+
+    # ---- Twitter/X ----
+    def extract_twitter(self):
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.atebits.Tweetie2", "%.db"):
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                for tbl in ("ZTFSDIRECTMESSAGE","direct_messages","dms","messages"):
+                    if tbl in tables:
+                        cols = [x[1] for x in c.execute(f"PRAGMA table_info({tbl})")]
+                        rows = c.execute(f"SELECT * FROM {tbl} LIMIT 5000").fetchall()
+                        self.write_csv("twitter_dms.csv", cols, rows)
+                        break
+                c.close()
+                break
+            except Exception: continue
+
+    # ---- Discord ----
+    def extract_discord(self):
+        # Discord stores in Documents/RCTAsyncLocalStorage_V1/manifest.json
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.hammerandchisel.discord", "%manifest.json"):
+            try:
+                data = json.loads(p.read_text())
+                (self.out / "discord_storage.json").write_text(
+                    json.dumps(data, indent=2)[:2_000_000])
+                self.summary["discord_storage.json"] = 1
+                print(f"  [+] discord_storage.json          extracted")
+                break
+            except Exception: continue
+
+    # ---- Slack ----
+    def extract_slack(self):
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.tinyspeck.chatlyio", "%.db"):
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                if "ZSKMESSAGE" in tables:
+                    rows = c.execute(
+                        "SELECT ZTIMESTAMP, ZCHANNELID, ZUSERID, ZTEXT "
+                        "FROM ZSKMESSAGE LIMIT 50000").fetchall()
+                    self.write_csv("slack_messages.csv",
+                        ["ts","channel","user","text"],
+                        [[unix_ts(a),b,c_,d] for a,b,c_,d in rows])
+                    c.close(); break
+                c.close()
+            except Exception: continue
+
+    # ---- Apple Mail ----
+    def extract_mail(self):
+        p = self.manifest.find("HomeDomain",
+              "Library/Mail/V6/MailData/Envelope Index")
+        if not p:
+            p = self.manifest.find("HomeDomain",
+                  "Library/Mail/V5/MailData/Envelope Index")
+        if not p:
+            for p, _ in self.manifest.find_like("HomeDomain",
+                                                "Library/Mail/%Envelope Index"):
+                break
+            if not p: return
+        try:
+            c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            rows = c.execute("""
+                SELECT date_sent, sender, subject, mailbox, read, flagged
+                FROM messages ORDER BY date_sent DESC LIMIT 20000""").fetchall()
+            self.write_csv("mail.csv",
+                ["date_sent","sender","subject","mailbox","read","flagged"],
+                [[unix_ts(a), b, c_, d, e, f_] for a,b,c_,d,e,f_ in rows])
+            c.close()
+        except Exception as e:
+            print(f"    [warn] mail: {e}")
+
+    # ---- Voice Memos ----
+    def extract_voice_memos(self):
+        p = self.manifest.find("AppDomain-com.apple.VoiceMemos",
+              "Library/Recordings/CloudRecordings.db")
+        if not p:
+            for p, _ in self.manifest.find_like(
+                    "AppDomain-com.apple.VoiceMemos", "%CloudRecordings.db"):
+                break
+            if not p: return
+        try:
+            c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            rows = c.execute("""
+                SELECT ZCUSTOMLABEL, ZDATE, ZDURATION, ZPATH
+                FROM ZCLOUDRECORDING ORDER BY ZDATE DESC""").fetchall()
+            self.write_csv("voice_memos.csv",
+                ["label","date","duration_sec","path"],
+                [[a or "", ios_ts(b), c_, d or ""] for a,b,c_,d in rows])
+            c.close()
+        except Exception as e:
+            print(f"    [warn] voice memos: {e}")
+
+    # ---- Apple Maps history ----
+    def extract_maps(self):
+        # Search history in HistoryStore*
+        for p, rp in self.manifest.find_like(
+                "AppDomain-com.apple.Maps", "%HistoryStore%"):
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                for tbl in ("SearchHistory","ZHISTORYITEM","MSPHistoryItem"):
+                    if tbl in tables:
+                        rows = c.execute(f"SELECT * FROM {tbl} LIMIT 5000").fetchall()
+                        cols = [x[1] for x in c.execute(f"PRAGMA table_info({tbl})")]
+                        self.write_csv(f"maps_{tbl}.csv", cols, rows)
+                c.close()
+            except Exception: continue
+
+    # ---- Podcasts subscriptions + listening ----
+    def extract_podcasts(self):
+        p = self.manifest.find("AppDomain-com.apple.podcasts",
+              "Documents/MTLibrary.sqlite")
+        if not p:
+            for p, _ in self.manifest.find_like(
+                    "AppDomain-com.apple.podcasts", "%MTLibrary.sqlite"):
+                break
+            if not p: return
+        try:
+            c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            tables = [r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")]
+            if "ZMTPODCAST" in tables:
+                rows = c.execute(
+                    "SELECT ZTITLE, ZAUTHOR, ZFEEDURL, ZLASTUPDATEDATE, "
+                    "ZSUBSCRIBED FROM ZMTPODCAST").fetchall()
+                self.write_csv("podcasts.csv",
+                    ["title","author","feed_url","last_update","subscribed"],
+                    [[a,b,c_,ios_ts(d),e] for a,b,c_,d,e in rows])
+            if "ZMTEPISODE" in tables:
+                rows = c.execute(
+                    "SELECT ZTITLE, ZPLAYCOUNT, ZLASTUSERMARKEDASPLAYEDDATE, "
+                    "ZDURATION FROM ZMTEPISODE LIMIT 20000").fetchall()
+                self.write_csv("podcast_episodes.csv",
+                    ["title","play_count","last_played","duration_sec"],
+                    [[a,b,ios_ts(c_),d] for a,b,c_,d in rows])
+            c.close()
+        except Exception as e:
+            print(f"    [warn] podcasts: {e}")
+
+    # ---- Apple Wallet + Apple Pay ----
+    def extract_wallet(self):
+        # nanopasses.sqlite3 (older) / passes23.sqlite (newer)
+        for dbfile in ("passes23.sqlite","nanopasses.sqlite3","passes.sqlite"):
+            for p, rp in self.manifest.find_like(
+                    "AppDomain-com.apple.Passbook", f"%{dbfile}"):
+                try:
+                    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                    tables = [r[0] for r in c.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")]
+                    if "pass" in tables:
+                        rows = c.execute("SELECT * FROM pass LIMIT 500").fetchall()
+                        cols = [x[1] for x in c.execute("PRAGMA table_info(pass)")]
+                        self.write_csv("wallet_passes.csv", cols,
+                                       [[str(x)[:200] for x in r] for r in rows])
+                    if "payment_transaction" in tables:
+                        rows = c.execute("SELECT * FROM payment_transaction "
+                                         "LIMIT 5000").fetchall()
+                        cols = [x[1] for x in c.execute(
+                            "PRAGMA table_info(payment_transaction)")]
+                        self.write_csv("apple_pay_transactions.csv", cols,
+                                       [[str(x)[:200] for x in r] for r in rows])
+                    c.close()
+                    return
+                except Exception: continue
+
+    # ---- Bluetooth pairing history ----
+    def extract_bluetooth(self):
+        for p, rp in self.manifest.find_like(
+                "SystemPreferencesDomain", "%bluetooth.plist"):
+            try:
+                with p.open("rb") as fh: d = plistlib.load(fh)
+                (self.out / "bluetooth_pairings.json").write_text(
+                    json.dumps(d, indent=2, default=str)[:2_000_000])
+                self.summary["bluetooth_pairings.json"] = 1
+                print(f"  [+] bluetooth_pairings.json       extracted")
+                return
+            except Exception: continue
+
+    # ---- Screen Time ----
+    def extract_screentime(self):
+        p = self.manifest.find(
+            "AppDomainGroup-group.com.apple.usernoted", "Library/UserNotifications/db2/db")
+        # The real Screen Time DB is elsewhere:
+        for p, rp in self.manifest.find_like(
+                "AppDomainGroup-group.com.apple.dutch", "%.db"):
+            try:
+                c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+                tables = [r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")]
+                if "ZUSAGEBLOCK" in tables:
+                    rows = c.execute(
+                        "SELECT ZDEVICEID, ZSTARTDATE, ZDURATION "
+                        "FROM ZUSAGEBLOCK ORDER BY ZSTARTDATE DESC "
+                        "LIMIT 50000").fetchall()
+                    self.write_csv("screentime_usage.csv",
+                        ["device_id","start","duration_sec"],
+                        [[a, ios_ts(b), c_] for a,b,c_ in rows])
+                    c.close()
+                    break
+                c.close()
+            except Exception: continue
+
+    # ---- HealthKit (all types, not just steps) ----
+    def extract_health_all(self):
+        p = self.manifest.find("HealthDomain", "Health/healthdb_secure.sqlite")
+        if not p: return
+        try:
+            c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            # Get counts per data type
+            rows = c.execute("""
+                SELECT ZTYPE, COUNT(*), MIN(ZSTARTDATE), MAX(ZSTARTDATE)
+                FROM ZOBJECT WHERE ZTYPE IS NOT NULL
+                GROUP BY ZTYPE""").fetchall()
+            HK_TYPES = {
+                5:"HeartRate", 7:"Steps", 8:"DistanceWalking", 9:"BasalEnergy",
+                10:"ActiveEnergy", 20:"Height", 21:"BodyMass", 22:"BodyMassIndex",
+                27:"BloodPressure", 32:"SleepAnalysis", 40:"AppleExerciseTime",
+                49:"WalkingSpeed", 63:"OxygenSaturation", 70:"RespiratoryRate",
+                75:"Vo2Max",
+            }
+            summary_rows = [[t, HK_TYPES.get(t,f"type_{t}"), cnt,
+                             ios_ts(mn), ios_ts(mx)]
+                            for t, cnt, mn, mx in rows]
+            self.write_csv("health_types_summary.csv",
+                ["type_id","name","count","first_date","last_date"],
+                summary_rows)
+            # Extract sleep, heart rate, workouts
+            for t_id, name in [(5,"heart_rate"),(32,"sleep"),(70,"respiratory_rate")]:
+                rs = c.execute(
+                    "SELECT ZSTARTDATE, ZENDDATE, ZQUANTITY FROM ZOBJECT "
+                    f"WHERE ZTYPE = {t_id} ORDER BY ZSTARTDATE LIMIT 100000"
+                ).fetchall()
+                if rs:
+                    self.write_csv(f"health_{name}.csv",
+                        ["start","end","value"],
+                        [[ios_ts(a),ios_ts(b),c_] for a,b,c_ in rs])
+            c.close()
+        except Exception as e:
+            print(f"    [warn] health_all: {e}")
+
+    # ---- Wi-Fi networks ----
+    def extract_wifi(self):
+        for p, rp in self.manifest.find_like("SystemPreferencesDomain",
+                                             "%wifi%.plist"):
+            try:
+                with p.open("rb") as fh: d = plistlib.load(fh)
+            except Exception: continue
+            nets = d.get("List of known networks") or \
+                   d.get("com.apple.wifi.known-networks") or []
+            out = []
+            for n in (nets if isinstance(nets, list) else nets.values()):
+                if not isinstance(n, dict): continue
+                out.append([n.get("SSID_STR", n.get("SSID", "")),
+                            n.get("BSSID", ""),
+                            n.get("lastAutoJoined") or n.get("lastJoined") or "",
+                            n.get("SecurityMode", "")])
+            if out:
+                self.write_csv("wifi.csv",
+                               ["ssid","bssid","last_joined","security"], out)
+                break
+
+    # ---- Report ----
+    def write_report(self):
+        rows = "".join(
+            f"<tr><td><a href='{html.escape(name)}'>{html.escape(name)}</a></td>"
+            f"<td>{count}</td></tr>"
+            for name, count in sorted(self.summary.items()))
+        r = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Forensic Report — {self.backup.name}</title>
+<style>
+body{{font-family:sans-serif;max-width:900px;margin:30px auto;color:#222;}}
+h1{{border-bottom:2px solid #444;padding-bottom:6px;}}
+table{{border-collapse:collapse;width:100%;}}
+td,th{{border:1px solid #ccc;padding:6px 10px;text-align:left;}}
+th{{background:#eee;}}
+</style></head><body>
+<h1>Forensic Extraction Report</h1>
+<p><b>Source backup:</b> {html.escape(str(self.backup))}<br>
+<b>Generated:</b> {datetime.datetime.now().isoformat(timespec='seconds')}<br>
+<b>Tool:</b> hackit-forensics</p>
+<h2>Extracted artifacts</h2>
+<table><tr><th>File</th><th>Rows / count</th></tr>{rows}</table>
+<p>All CSVs are UTF-8 with header row. messages.html is a rendered chat view
+(last 2000 messages).</p>
+</body></html>"""
+        (self.out / "report.html").write_text(r)
+        print(f"\n  [+] report.html                   index page")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("backup_dir", help="Path to idevicebackup2 backup directory")
+    ap.add_argument("--out", default=None,
+                    help="Output directory (default: ./forensics/<backup_name>/)")
+    args = ap.parse_args()
+
+    b = Path(args.backup_dir).resolve()
+    if not b.is_dir():
+        print(f"[-] Not a directory: {b}", file=sys.stderr); sys.exit(1)
+
+    out = Path(args.out) if args.out else \
+          Path("forensics") / b.name
+    print(f"[*] Backup: {b}")
+    print(f"[*] Output: {out}\n")
+
+    try:
+        x = Extractor(b, out)
+    except FileNotFoundError as e:
+        print(f"[-] {e}", file=sys.stderr); sys.exit(1)
+
+    for step in ("device_info","contacts","messages","calls","notes",
+                 "safari","apps","photos","voicemails","reminders",
+                 "calendar","wifi","whatsapp","whatsapp_media",
+                 "signal","telegram",
+                 "deleted","locations","health","health_all",
+                 "snapchat","instagram","fbmessenger","twitter","discord","slack",
+                 "mail","voice_memos","maps","podcasts","wallet",
+                 "bluetooth","screentime"):
+        fn = getattr(x, f"extract_{step}", None)
+        if fn:
+            print(f"[*] {step}...")
+            try: fn()
+            except Exception as e: print(f"    [warn] {e}")
+
+    # Load and run any user extractor plugins from plugins/extractor_*.py
+    plugins_dir = Path(__file__).resolve().parent.parent / "plugins"
+    if plugins_dir.is_dir():
+        import importlib.util
+        for pf in sorted(plugins_dir.glob("extractor_*.py")):
+            print(f"[*] plugin: {pf.name}")
+            try:
+                spec = importlib.util.spec_from_file_location(pf.stem, pf)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "run"):
+                    result = mod.run(x.manifest.conn, x.backup, x.out)
+                    if result:
+                        x.summary[f"plugin:{pf.stem}"] = str(result)[:120]
+            except Exception as e:
+                print(f"    [warn] {pf.name}: {e}")
+
+    x.write_report()
+    x.close()
+    print(f"\n[+] Done. Open: {out}/report.html")
+
+if __name__ == "__main__":
+    main()

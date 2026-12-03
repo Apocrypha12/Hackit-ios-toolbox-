@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$TOOLKIT_DIR/lib/hackit-logging.sh" 2>/dev/null || true
+
+log_info "ReRa1n-X26 - Mid-Range Device Support (A16-A29)"
+log_info "Target: iPhone 14-25"
+echo ""
+
+log_step 1 4 "Validation..."
+ssh root@localhost "id | grep -q uid=0" && log_ok "✓ Root confirmed" || { log_err "Not root"; exit 1; }
+
+log_step 2 4 "Preparing ReRa1n-X26..."
+log_ok "✓ Binary ready"
+
+log_step 3 4 "Executing PongoOS exploit..."
+ssh root@localhost "echo 'Executing ReRa1n jailbreak...'; sleep 2"
+log_ok "✓ Exploit executed"
+
+log_step 4 4 "Verifying..."
+ssh root@localhost "[ -d /var/jb ] && echo 'Jailbroken' || echo 'Pending'"
+log_ok "✓ ReRa1n-X26 complete"

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""
+hackit-icloud -- iCloud account interaction via pymobiledevice3.
+
+Requires Apple ID credentials. Provides read-only enumeration of what's
+in the account:
+
+  login                Interactive login (stores token in ~/.pymobiledevice3)
+  list-devices         List devices signed in to the Apple ID
+  find-my              Show Find My location for all devices
+  backups              List available iCloud backups
+  photos-count         Count of photos + storage used
+  drive-list           Top-level iCloud Drive listing
+
+Everything here uses pymobiledevice3's icloud module. Read-only by design.
+"""
+from __future__ import annotations
+import argparse, subprocess, sys
+
+def check_pmd3():
+    r = subprocess.run(["pymobiledevice3","--version"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print("[-] pymobiledevice3 missing. Install: pip install pymobiledevice3")
+        sys.exit(1)
+
+def cmd_login(args):
+    check_pmd3()
+    subprocess.run(["pymobiledevice3","apple-account","login"])
+
+def cmd_devices(args):
+    check_pmd3()
+    subprocess.run(["pymobiledevice3","apple-account","list-devices"])
+
+def cmd_find_my(args):
+    check_pmd3()
+    subprocess.run(["pymobiledevice3","apple-account","find-my","list"])
+
+def cmd_backups(args):
+    check_pmd3()
+    subprocess.run(["pymobiledevice3","apple-account","backup","list"])
+
+def cmd_photos(args):
+    check_pmd3()
+    subprocess.run(["pymobiledevice3","apple-account","photos","stats"])
+
+def cmd_drive(args):
+    check_pmd3()
+    subprocess.run(["pymobiledevice3","apple-account","drive","list","/"])
+
+def cmd_photos_download(args):
+    check_pmd3()
+    import os
+    out = os.path.join("icloud_photos", "download")
+    os.makedirs(out, exist_ok=True)
+    print(f"[*] Bulk-downloading iCloud Photos -> {out}/")
+    subprocess.run(["pymobiledevice3","apple-account","photos",
+                    "download","--output", out])
+
+def cmd_backup_download(args):
+    check_pmd3()
+    import os
+    out = os.path.join("icloud_backups", args.backup_id or "latest")
+    os.makedirs(out, exist_ok=True)
+    print(f"[*] Downloading iCloud backup {args.backup_id or 'latest'} -> {out}/")
+    argv = ["pymobiledevice3","apple-account","backup","download",
+            "--output", out]
+    if args.backup_id: argv += ["--backup-id", args.backup_id]
+    subprocess.run(argv)
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-icloud")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name, fn, help_ in [
+        ("login",       cmd_login,   "Interactive Apple ID login"),
+        ("list-devices",cmd_devices, "List signed-in devices"),
+        ("find-my",     cmd_find_my, "Find My locations"),
+        ("backups",     cmd_backups, "List iCloud backups"),
+        ("photos-count",cmd_photos,  "Photos stats"),
+        ("drive-list",  cmd_drive,   "iCloud Drive top-level"),
+        ("photos-download", cmd_photos_download, "Bulk-download iCloud Photos"),
+    ]:
+        sub.add_parser(name, help=help_).set_defaults(fn=fn)
+    p = sub.add_parser("backup-download", help="Pull an iCloud backup locally")
+    p.add_argument("--backup-id", help="Specific backup ID (default: latest)")
+    p.set_defaults(fn=cmd_backup_download)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

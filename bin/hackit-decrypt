@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""
+hackit-decrypt -- Decrypt encrypted iOS backups.
+
+Encrypted backups (default when the user set an iTunes/Finder backup
+password) use AES-CBC on individual files, keyed off the backup password
+via PBKDF2 + a per-file class key wrapped in the Manifest.plist backup
+key bag.
+
+This uses the 'iphone_backup_decrypt' package (pip installable).
+
+Commands:
+  decrypt <backup> <password> [--out DIR]   Decrypt to a normal backup dir
+  test-password <backup> <password>          Just test if the password works
+  brute-force <backup> <wordlist>            Try passwords from a wordlist
+
+Once decrypted, run hackit-forensics on the output directory as normal.
+"""
+from __future__ import annotations
+import argparse, plistlib, subprocess, sys
+from pathlib import Path
+
+def install_if_missing():
+    try:
+        import iphone_backup_decrypt  # noqa
+    except ImportError:
+        print("[*] Installing iphone_backup_decrypt via pip...")
+        subprocess.run(["python3","-m","pip","install",
+                        "--break-system-packages","iphone_backup_decrypt"],
+                        check=True)
+
+def is_encrypted(backup: Path) -> bool:
+    m = backup / "Manifest.plist"
+    if not m.exists(): return False
+    try:
+        with m.open("rb") as f: d = plistlib.load(f)
+        return bool(d.get("IsEncrypted"))
+    except Exception:
+        return False
+
+def cmd_decrypt(args):
+    install_if_missing()
+    from iphone_backup_decrypt import EncryptedBackup
+    b = Path(args.backup)
+    out = Path(args.out) if args.out else b.parent / f"{b.name}-decrypted"
+    out.mkdir(exist_ok=True)
+    if not is_encrypted(b):
+        print(f"[i] Backup at {b} is NOT encrypted; just copy it.")
+        return
+    print(f"[*] Decrypting {b} -> {out}")
+    eb = EncryptedBackup(backup_directory=str(b), passphrase=args.password)
+    eb.extract_all_files(output_folder=str(out))
+    print(f"[+] Done. Now run: sudo bin/hackit-forensics {out}")
+
+def cmd_test(args):
+    install_if_missing()
+    from iphone_backup_decrypt import EncryptedBackup
+    b = Path(args.backup)
+    try:
+        eb = EncryptedBackup(backup_directory=str(b), passphrase=args.password)
+        eb.test_decryption()
+        print("[+] Password is CORRECT.")
+    except Exception as e:
+        print(f"[-] Password wrong: {e}")
+
+def cmd_brute(args):
+    install_if_missing()
+    from iphone_backup_decrypt import EncryptedBackup
+    b = Path(args.backup)
+    wl = Path(args.wordlist)
+    if not wl.exists():
+        print(f"[-] Wordlist not found: {wl}"); sys.exit(1)
+    print(f"[*] Trying passwords from {wl} against {b}...")
+    tried = 0
+    for line in wl.open(encoding="utf-8", errors="ignore"):
+        pwd = line.strip()
+        if not pwd: continue
+        tried += 1
+        try:
+            eb = EncryptedBackup(backup_directory=str(b), passphrase=pwd)
+            eb.test_decryption()
+            print(f"\n[+] FOUND: '{pwd}'  (after {tried} tries)")
+            return
+        except Exception:
+            if tried % 100 == 0:
+                print(f"    ...tried {tried}", end="\r")
+    print(f"\n[-] Exhausted {tried} passwords. No match.")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-decrypt")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("decrypt"); p.add_argument("backup"); p.add_argument("password")
+    p.add_argument("--out"); p.set_defaults(fn=cmd_decrypt)
+    p = sub.add_parser("test-password"); p.add_argument("backup"); p.add_argument("password")
+    p.set_defaults(fn=cmd_test)
+    p = sub.add_parser("brute-force"); p.add_argument("backup"); p.add_argument("wordlist")
+    p.set_defaults(fn=cmd_brute)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Device Fingerprinting - Complete hardware/firmware/security profiling"""
+
+import os, sys, json, subprocess, time, argparse
+from pathlib import Path
+from typing import Optional, Dict
+from dataclasses import dataclass, asdict
+from datetime import datetime
+
+@dataclass
+class DeviceFingerprint:
+    timestamp: str
+    device_id: str
+    hardware: Dict
+    firmware: Dict
+    security: Dict
+    network: Dict
+    installed_apps: list
+    processes: list
+    jailbreak_indicators: Dict
+
+class DeviceFingerprinter:
+    def __init__(self, device="root@localhost", profile_dir=None):
+        self.device = device
+        self.profile_dir = Path(profile_dir or f"{os.path.expanduser('~')}/.hackit/device-profiles")
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+
+    def log(self, msg): print(f"[*] {msg}")
+
+    def run_cmd(self, cmd, timeout=10):
+        try:
+            result = subprocess.run(
+                ["ssh", self.device, cmd],
+                capture_output=True, text=True, timeout=timeout
+            )
+            return result.stdout.strip() if result.returncode == 0 else None
+        except: return None
+
+    def get_hardware_info(self) -> Dict:
+        self.log("Collecting hardware info...")
+        return {
+            "machine": self.run_cmd("sysctl -n hw.machine"),
+            "processor_count": self.run_cmd("sysctl -n hw.ncpu"),
+            "memory_bytes": self.run_cmd("sysctl -n hw.memsize"),
+            "disk_size": self.run_cmd("df / | tail -1 | awk '{print $2}'"),
+            "model_name": self.run_cmd("sysctl -n hw.model"),
+            "cpu_brand": self.run_cmd("sysctl -n hw.brand_string"),
+        }
+
+    def get_firmware_info(self) -> Dict:
+        self.log("Collecting firmware info...")
+        return {
+            "ios_version": self.run_cmd("cat /System/Library/CoreServices/SystemVersion.plist | grep -A1 ProductVersion | grep -oP '[\\d.]+'"),
+            "build_version": self.run_cmd("cat /System/Library/CoreServices/SystemVersion.plist | grep -A1 ProductBuildVersion | grep -oP '[^<]+'"),
+            "kernel_version": self.run_cmd("uname -r"),
+            "bootloader": self.run_cmd("nvram -p | grep 'boot'"),
+            "boot_mode": self.run_cmd("[ -d /var/jb ] && echo jailbroken || echo stock"),
+        }
+
+    def get_security_info(self) -> Dict:
+        self.log("Collecting security info...")
+        return {
+            "selinux_status": self.run_cmd("getenforce 2>/dev/null || echo 'N/A'"),
+            "code_signing": self.run_cmd("codesign -d /var/jb 2>&1 | head -1 || echo 'unknown'"),
+            "sandbox_status": self.run_cmd("[ -f /System/Library/Caches/com.apple.dyld ] && echo 'enabled' || echo 'unknown'"),
+            "firewall": self.run_cmd("defaults read /Library/Preferences/com.apple.alf globalstate 2>/dev/null || echo 'unknown'"),
+            "mdm_enrolled": self.run_cmd("mdmclient status 2>/dev/null | grep -q 'Enrolled' && echo 'yes' || echo 'no'"),
+            "activation_lock": self.run_cmd("[ -f /var/mobile/Library/FMiP/ServerFMiPPublicKey ] && echo 'enabled' || echo 'disabled'"),
+        }
+
+    def get_network_info(self) -> Dict:
+        self.log("Collecting network info...")
+        return {
+            "ip_address": self.run_cmd("ifconfig | grep 'inet ' | head -1 | awk '{print $2}'"),
+            "wifi_ssid": self.run_cmd("networksetup -getairportnetwork en0 2>/dev/null | sed 's/.*: //'"),
+            "dns_servers": self.run_cmd("cat /etc/resolv.conf | grep nameserver | head -3"),
+            "mac_address": self.run_cmd("ifconfig en0 | grep ether | awk '{print $2}'"),
+            "gateway": self.run_cmd("netstat -nr | grep default | head -1 | awk '{print $2}'"),
+        }
+
+    def get_installed_apps(self, limit=50) -> list:
+        self.log(f"Collecting installed apps (limit {limit})...")
+        apps_raw = self.run_cmd(f"find /Applications -maxdepth 2 -name '*.app' -type d | head -{limit}")
+        return [app.split('/')[-1] for app in (apps_raw or "").split('\n') if app]
+
+    def get_running_processes(self, limit=30) -> list:
+        self.log(f"Collecting running processes (limit {limit})...")
+        procs_raw = self.run_cmd(f"ps aux | tail -n +2 | head -{limit} | awk '{{print $11}}'")
+        return [(p.split('/')[-1] if '/' in p else p) for p in (procs_raw or "").split('\n') if p]
+
+    def get_jailbreak_indicators(self) -> Dict:
+        self.log("Checking jailbreak indicators...")
+        indicators = {
+            "jb_directory": bool(self.run_cmd("[ -d /var/jb ] && echo 1 || echo 0") == "1"),
+            "cydia": bool(self.run_cmd("[ -d /Applications/Cydia.app ] && echo 1 || echo 0") == "1"),
+            "sileo": bool(self.run_cmd("[ -d /Applications/Sileo.app ] && echo 1 || echo 0") == "1"),
+            "ssh_enabled": bool(self.run_cmd("launchctl list | grep ssh") is not None),
+            "root_shell": bool(self.run_cmd("id | grep uid=0") is not None),
+            "substrate": bool(self.run_cmd("[ -f /Library/MobileSubstrate/MobileSubstrate.dylib ] && echo 1 || echo 0") == "1"),
+        }
+        return {k: v for k, v in indicators.items()}
+
+    def fingerprint(self) -> DeviceFingerprint:
+        """Complete device fingerprinting"""
+        self.log(f"Starting fingerprint of {self.device}")
+        print("="*70)
+
+        fp = DeviceFingerprint(
+            timestamp=datetime.now().isoformat(),
+            device_id=self.device,
+            hardware=self.get_hardware_info(),
+            firmware=self.get_firmware_info(),
+            security=self.get_security_info(),
+            network=self.get_network_info(),
+            installed_apps=self.get_installed_apps(),
+            processes=self.get_running_processes(),
+            jailbreak_indicators=self.get_jailbreak_indicators()
+        )
+
+        self.log("Fingerprinting complete")
+        return fp
+
+    def print_fingerprint(self, fp: DeviceFingerprint):
+        """Print fingerprint summary"""
+        print(f"\nDevice Fingerprint - {fp.device_id}\n")
+
+        print(f"Hardware:")
+        for k, v in fp.hardware.items():
+            print(f"  {k:20} {v}")
+
+        print(f"\nFirmware:")
+        for k, v in fp.firmware.items():
+            print(f"  {k:20} {v}")
+
+        print(f"\nSecurity:")
+        for k, v in fp.security.items():
+            print(f"  {k:20} {v}")
+
+        print(f"\nNetwork:")
+        for k, v in fp.network.items():
+            print(f"  {k:20} {v}")
+
+        jb_score = sum(fp.jailbreak_indicators.values())
+        print(f"\nJailbreak Indicators: {jb_score}/6")
+        for k, v in fp.jailbreak_indicators.items():
+            print(f"  {k:20} {'✓' if v else '✗'}")
+
+        print(f"\nInstalled Apps: {len(fp.installed_apps)}")
+        for app in fp.installed_apps[:10]:
+            print(f"  • {app}")
+        if len(fp.installed_apps) > 10:
+            print(f"  ... and {len(fp.installed_apps)-10} more")
+
+        print(f"\nRunning Processes: {len(fp.processes)}")
+        for proc in fp.processes[:10]:
+            print(f"  • {proc}")
+
+        print("="*70)
+
+    def save_fingerprint(self, fp: DeviceFingerprint, filename=None):
+        """Save fingerprint to file"""
+        if not filename:
+            filename = f"fingerprint_{fp.device_id.replace(':', '_')}_{int(time.time())}.json"
+
+        file_path = self.profile_dir / filename
+        with open(file_path, 'w') as f:
+            json.dump(asdict(fp), f, indent=2)
+
+        print(f"\n✓ Fingerprint saved to {file_path}")
+        return file_path
+
+def main():
+    parser = argparse.ArgumentParser(description="Device Fingerprinting")
+    parser.add_argument("--device", default="root@localhost")
+    parser.add_argument("--export", action="store_true")
+    parser.add_argument("--output")
+
+    args = parser.parse_args()
+
+    fp_tool = DeviceFingerprinter(args.device)
+    fp = fp_tool.fingerprint()
+
+    fp_tool.print_fingerprint(fp)
+
+    if args.export:
+        fp_tool.save_fingerprint(fp, args.output)
+
+if __name__ == "__main__":
+    main()

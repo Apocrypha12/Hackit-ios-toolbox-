@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""
+hackit-unlock -- Passcode / unlock helpers with honest constraints.
+
+Cellebrite/GreyKey/XRY unlock devices via undisclosed exploits and
+custom hardware that talks to the Secure Enclave. We don't have those.
+What we CAN legitimately do on our own jailbroken checkm8 devices:
+
+  keybag <backup>       Extract & parse the backup's keybag structure
+  systembag             Pull /var/keybags/systembag.kb via SSH
+  attempt-count <n>     Reset the passcode attempt-count on jailbroken
+                        A5-A6 devices (no Secure Enclave -- older only)
+  brute-backup          (see hackit-decrypt brute-force -- backup password)
+  info                  Print the honest capability matrix
+
+Design principle: this tool never lies about what it can do. If your
+device has a Secure Enclave (A7+), offline passcode attack is not
+possible on hardware anyone in the world outside Apple has.
+
+Usage:
+  hackit-unlock info
+  hackit-unlock keybag <backup_dir>
+  hackit-unlock systembag           (needs jailbroken device with SSH)
+"""
+from __future__ import annotations
+import argparse, os, plistlib, struct, subprocess, sys, time
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def sh_out(*a, timeout=10):
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+def cmd_info(args):
+    print("""
+Passcode attack capability matrix
+==================================
+
+Device / Chip     | Secure Enclave | Offline attack | Online attack
+------------------|----------------|----------------|----------------------
+A5, A5X, A6, A6X  | NO             | YES (feasible) | YES (unlimited tries)
+A7-A11 (checkm8)  | YES            | NO (SE-bound)  | Rate-limited by SE
+A12 and newer     | YES            | NO             | Rate-limited by SE
+
+What this means:
+  * A5/A6 devices (iPhone 4S/5/5c, iPad 2/3/4, iPad Mini, older):
+    Passcode-derived class keys can be brute-forced offline once
+    you have root on the device (via checkra1n/palera1n). The key
+    derivation is PBKDF2 with a device-UID salt, but the UID is
+    accessible on-device.
+
+  * A7-A11 devices (iPhone 5s through iPhone X, iPad Air+):
+    The UID key is inside the Secure Enclave. It CANNOT be extracted.
+    Any passcode attempt must go through the SE, which enforces
+    escalating delays (10s -> 1m -> 5m -> 15m -> 1h) and can be
+    configured to wipe after 10 failed attempts.
+
+    GrayKey and Cellebrite buy undisclosed SE exploits to bypass
+    these delays. Those exploits are proprietary and rotate as
+    Apple patches. No open-source project has equivalent access.
+
+  * A12 and newer:
+    Same SE story, plus additional 2nd-gen SE protections. No
+    public BootROM exploit exists either (no checkm8).
+
+Legitimate offline attacks that DO work:
+  * Encrypted iTunes/Finder backups -- 10000+ passwords/sec
+    hackit-decrypt brute-force <backup> <wordlist>
+  * Known-plaintext attacks on individual encrypted files if you
+    have the file both encrypted (from backup) and decrypted (from
+    another source)
+  * Backup passcode recovery via iCloud escrow (needs the Apple ID)
+""")
+
+def cmd_keybag(args):
+    """Parse the backup's keybag from Manifest.plist."""
+    b = Path(args.backup)
+    m = b / "Manifest.plist"
+    if not m.exists():
+        print(f"[-] No Manifest.plist in {b}"); sys.exit(1)
+    with m.open("rb") as f: d = plistlib.load(f)
+
+    print(f"[*] Backup: {b}")
+    print(f"    Encrypted: {d.get('IsEncrypted')}")
+    print(f"    Version:   {d.get('Version')}")
+    print(f"    Date:      {d.get('Date')}")
+
+    kb = d.get("BackupKeyBag")
+    if not kb:
+        print("[-] No BackupKeyBag in Manifest.plist"); return
+
+    print(f"\n[*] Keybag: {len(kb)} bytes")
+    # Keybag is TLV: 4-byte tag, 4-byte length, value
+    i = 0
+    print("    Tag  Len  Value(hex, truncated)")
+    while i + 8 <= len(kb):
+        tag = kb[i:i+4].decode('ascii','replace')
+        length = struct.unpack(">I", kb[i+4:i+8])[0]
+        val = kb[i+8:i+8+length]
+        print(f"    {tag:<4} {length:<4} {val.hex()[:64]}")
+        if tag == "TYPE":
+            t = struct.unpack(">I", val)[0]
+            kinds = {0:"System", 1:"Backup", 2:"Escrow", 3:"OTA"}
+            print(f"       (kind = {kinds.get(t,t)})")
+        if tag == "ITER":
+            print(f"       (PBKDF2 iterations = {struct.unpack('>I', val)[0]})")
+        i += 8 + length
+
+    print(f"\n[*] With this keybag and the backup password, iphone_backup_decrypt")
+    print("    can derive the class keys. Use: hackit-decrypt decrypt <backup> <pw>")
+    print("    To try a wordlist: hackit-decrypt brute-force <backup> <wordlist>")
+
+def cmd_systembag(args):
+    """Pull /var/keybags/systembag.kb from jailbroken device."""
+    if os.geteuid() != 0:
+        print("[-] Needs root for USB access."); sys.exit(1)
+    subprocess.run(["pkill","-f","iproxy 2222"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = None
+    for port, pwd in [("22","alpine"),("44","alpine")]:
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc,_,_ = sh_out("sshpass","-p",pwd,"ssh",
+            "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+            "-p","2222","root@localhost","true")
+        if rc == 0:
+            out = TOOLKIT_ROOT / "keychain"; out.mkdir(exist_ok=True)
+            dst = out / "systembag.kb"
+            print(f"[*] Pulling systembag.kb via port {port}...")
+            for remote in ("/var/keybags/systembag.kb",
+                           "/private/var/keybags/systembag.kb"):
+                rc = subprocess.run(
+                    ["sshpass","-p",pwd,"scp","-o","StrictHostKeyChecking=no",
+                     "-P","2222", f"root@localhost:{remote}", str(dst)],
+                    timeout=30).returncode
+                if rc == 0 and dst.exists():
+                    print(f"[+] Wrote {dst} ({dst.stat().st_size} bytes)")
+                    print("[*] To parse: hackit-unlock keybag <backup>  (same format)")
+                    proc.terminate(); return
+            print("[-] systembag.kb not found at either path")
+            proc.terminate(); return
+        proc.terminate()
+    print("[-] No SSH port answered")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-unlock",
+        description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("info", help="Capability matrix").set_defaults(fn=cmd_info)
+    p = sub.add_parser("keybag", help="Parse a backup's keybag")
+    p.add_argument("backup"); p.set_defaults(fn=cmd_keybag)
+    sub.add_parser("systembag", help="Pull /var/keybags/systembag.kb from device"
+                   ).set_defaults(fn=cmd_systembag)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

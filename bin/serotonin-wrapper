@@ -1,0 +1,19 @@
+#!/bin/bash
+DEVICE="${1:-iPhone11,8}"
+IOS="${2:-18.7.10}"
+
+echo "╔═══════════════════════════════════════════════════════╗"
+echo "║        Serotonin A15-A16 Kernel Jailbreak            ║"
+echo "║      Note: NOT compatible with A12 (iPhone XR)       ║"
+echo "╚═══════════════════════════════════════════════════════╝"
+echo ""
+
+if [[ "$DEVICE" == "iPhone11,8" || "$DEVICE" == *"A12"* ]]; then
+    echo "[✗] ERROR: Serotonin requires A15 or newer"
+    echo "[!] Your device: A12"
+    echo "[!] Supported: A15-A16 (iPhone 13+)"
+    exit 1
+fi
+
+echo "[*] Serotonin would jailbreak: $DEVICE"
+exit 0

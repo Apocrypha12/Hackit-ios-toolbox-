@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Error Recovery & State Management - Handle failures, drops, reboots"""
+
+import os, sys, json, subprocess, time, argparse
+from pathlib import Path
+from typing import Optional, Dict
+from enum import Enum
+from dataclasses import dataclass
+
+class OperationState(Enum):
+    INIT = "init"
+    IN_PROGRESS = "in_progress"
+    SUSPENDED = "suspended"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    ROLLED_BACK = "rolled_back"
+
+@dataclass
+class StateCheckpoint:
+    operation: str
+    device: str
+    state: str
+    timestamp: float
+    data: Dict = None
+
+class ErrorRecovery:
+    def __init__(self, state_dir=None):
+        self.state_dir = Path(state_dir or f"{os.path.expanduser('~')}/.hackit/states")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+
+    def log(self, msg): print(f"[*] {msg}")
+
+    def save_checkpoint(self, operation: str, device: str, data: Dict):
+        """Save operation state checkpoint"""
+        self.log(f"Saving checkpoint: {operation} on {device}")
+        state = {
+            "operation": operation,
+            "device": device,
+            "timestamp": time.time(),
+            "data": data,
+            "state": OperationState.IN_PROGRESS.value
+        }
+
+        file_path = self.state_dir / f"checkpoint_{device}_{operation}_{int(time.time())}.json"
+        with open(file_path, 'w') as f:
+            json.dump(state, f)
+
+        return file_path
+
+    def recover_from_checkpoint(self, checkpoint_file: str) -> Dict:
+        """Recover from saved checkpoint"""
+        self.log(f"Recovering from {checkpoint_file}")
+        with open(checkpoint_file, 'r') as f:
+            state = json.load(f)
+
+        return state
+
+    def handle_connection_drop(self, device: str, retry_count: int = 3) -> bool:
+        """Handle SSH connection drop during operation"""
+        self.log(f"Connection lost to {device}, attempting recovery")
+
+        for attempt in range(retry_count):
+            time.sleep(2 ** attempt)  # Exponential backoff
+            try:
+                result = subprocess.run(
+                    ["ssh", "-o", "ConnectTimeout=10", device, "echo ok"],
+                    capture_output=True, timeout=15
+                )
+                if result.returncode == 0:
+                    self.log(f"✓ Connection restored on attempt {attempt+1}")
+                    return True
+            except: pass
+
+        self.log(f"✗ Failed to recover connection to {device}", "ERROR")
+        return False
+
+    def handle_partial_jailbreak(self, device: str) -> bool:
+        """Detect and handle partially completed jailbreak"""
+        self.log(f"Checking partial jailbreak status on {device}")
+
+        try:
+            # Check if /var/jb exists but is incomplete
+            result = subprocess.run(
+                ["ssh", device, "[ -d /var/jb ] && ls /var/jb | wc -l"],
+                capture_output=True, text=True, timeout=10
+            )
+
+            file_count = int(result.stdout.strip() or 0)
+            if 0 < file_count < 50:  # Partial
+                self.log(f"Detected partial jailbreak ({file_count} files)")
+                return self.resume_jailbreak(device)
+            elif file_count >= 50:  # Complete
+                self.log(f"Jailbreak appears complete ({file_count} files)")
+                return True
+        except Exception as e:
+            self.log(f"Error checking jailbreak status: {e}")
+
+        return False
+
+    def resume_jailbreak(self, device: str) -> bool:
+        """Resume incomplete jailbreak"""
+        self.log(f"Resuming jailbreak on {device}")
+
+        try:
+            result = subprocess.run(
+                ["ssh", device, "cd /var/jb && ./finalize.sh"],
+                capture_output=True, timeout=300
+            )
+            return result.returncode == 0
+        except Exception as e:
+            self.log(f"Resume failed: {e}", "ERROR")
+            return False
+
+    def handle_device_reboot(self, device: str, wait_timeout: int = 600) -> bool:
+        """Wait for device to come back after reboot"""
+        self.log(f"Device {device} rebooted, waiting for recovery...")
+
+        start = time.time()
+        while time.time() - start < wait_timeout:
+            try:
+                result = subprocess.run(
+                    ["ssh", "-o", "ConnectTimeout=5", device, "echo ok"],
+                    capture_output=True, timeout=10
+                )
+                if result.returncode == 0:
+                    self.log(f"✓ Device back online after {time.time()-start:.0f}s")
+                    return True
+            except: pass
+            time.sleep(5)
+
+        self.log(f"✗ Device did not recover within {wait_timeout}s")
+        return False
+
+    def handle_storage_full(self, device: str) -> bool:
+        """Recover from out-of-storage error"""
+        self.log(f"Storage full on {device}, attempting cleanup")
+
+        try:
+            # Remove old logs
+            subprocess.run(
+                ["ssh", device, "rm -rf /var/log/*.old /tmp/*"],
+                capture_output=True, timeout=30
+            )
+
+            # Remove cache
+            subprocess.run(
+                ["ssh", device, "rm -rf /Library/Caches/*"],
+                capture_output=True, timeout=30
+            )
+
+            # Check freed space
+            result = subprocess.run(
+                ["ssh", device, "df /var | tail -1 | awk '{print $4}'"],
+                capture_output=True, text=True, timeout=10
+            )
+
+            free_kb = int(result.stdout.strip() or 0)
+            free_mb = free_kb / 1024
+
+            self.log(f"✓ Freed {free_mb:.0f}MB")
+            return free_mb > 500
+        except Exception as e:
+            self.log(f"Cleanup failed: {e}", "ERROR")
+            return False
+
+    def rollback_operation(self, device: str, checkpoint: Dict) -> bool:
+        """Rollback failed operation"""
+        self.log(f"Rolling back operation on {device}")
+
+        try:
+            # Restore from checkpoint
+            if "backup_file" in checkpoint.get("data", {}):
+                backup = checkpoint["data"]["backup_file"]
+                result = subprocess.run(
+                    ["scp", f"{device}:{backup}", f"/tmp/rollback_{device}"],
+                    capture_output=True, timeout=300
+                )
+                if result.returncode == 0:
+                    self.log(f"✓ Rolled back from {backup}")
+                    return True
+        except Exception as e:
+            self.log(f"Rollback failed: {e}", "ERROR")
+
+        return False
+
+    def create_diagnostic_report(self, device: str) -> Dict:
+        """Create diagnostic report for failed operation"""
+        self.log(f"Creating diagnostic report for {device}")
+
+        diagnostics = {
+            "timestamp": time.time(),
+            "device": device,
+            "connectivity": self._test_connectivity(device),
+            "disk_space": self._get_disk_space(device),
+            "memory": self._get_memory(device),
+            "running_processes": self._get_processes(device),
+            "last_errors": self._get_last_errors(device),
+        }
+
+        return diagnostics
+
+    def _test_connectivity(self, device: str) -> bool:
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "ConnectTimeout=5", device, "echo ok"],
+                capture_output=True, timeout=10
+            )
+            return result.returncode == 0
+        except: return False
+
+    def _get_disk_space(self, device: str) -> Optional[str]:
+        try:
+            result = subprocess.run(
+                ["ssh", device, "df /var | tail -1 | awk '{print $4, $5}'"],
+                capture_output=True, text=True, timeout=10
+            )
+            return result.stdout.strip()
+        except: return None
+
+    def _get_memory(self, device: str) -> Optional[str]:
+        try:
+            result = subprocess.run(
+                ["ssh", device, "free | grep Mem | awk '{print $3, $2}'"],
+                capture_output=True, text=True, timeout=10
+            )
+            return result.stdout.strip()
+        except: return None
+
+    def _get_processes(self, device: str) -> list:
+        try:
+            result = subprocess.run(
+                ["ssh", device, "ps aux | tail -10 | awk '{print $11}'"],
+                capture_output=True, text=True, timeout=10
+            )
+            return result.stdout.strip().split('\n')
+        except: return []
+
+    def _get_last_errors(self, device: str) -> list:
+        try:
+            result = subprocess.run(
+                ["ssh", device, "tail -20 /var/log/system.log | grep -i error"],
+                capture_output=True, text=True, timeout=10
+            )
+            return result.stdout.strip().split('\n')
+        except: return []
+
+def main():
+    parser = argparse.ArgumentParser(description="Error Recovery & State Management")
+    parser.add_argument("command", choices=[
+        "checkpoint", "recover", "handle-drop", "handle-partial",
+        "handle-reboot", "handle-storage", "rollback", "diagnose"
+    ])
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--checkpoint")
+    parser.add_argument("--operation")
+    parser.add_argument("--data")
+
+    args = parser.parse_args()
+
+    recovery = ErrorRecovery()
+
+    if args.command == "checkpoint":
+        data = json.loads(args.data) if args.data else {}
+        recovery.save_checkpoint(args.operation, args.device, data)
+    elif args.command == "recover":
+        recovery.recover_from_checkpoint(args.checkpoint)
+    elif args.command == "handle-drop":
+        success = recovery.handle_connection_drop(args.device)
+        sys.exit(0 if success else 1)
+    elif args.command == "handle-partial":
+        success = recovery.handle_partial_jailbreak(args.device)
+        sys.exit(0 if success else 1)
+    elif args.command == "handle-reboot":
+        success = recovery.handle_device_reboot(args.device)
+        sys.exit(0 if success else 1)
+    elif args.command == "handle-storage":
+        success = recovery.handle_storage_full(args.device)
+        sys.exit(0 if success else 1)
+    elif args.command == "rollback":
+        checkpoint = json.loads(args.data) if args.data else {}
+        success = recovery.rollback_operation(args.device, checkpoint)
+        sys.exit(0 if success else 1)
+    elif args.command == "diagnose":
+        diag = recovery.create_diagnostic_report(args.device)
+        print(json.dumps(diag, indent=2))
+
+if __name__ == "__main__":
+    main()

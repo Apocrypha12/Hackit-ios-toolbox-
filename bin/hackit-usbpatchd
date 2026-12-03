@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""
+hackit-usbpatchd -- Patch iOS USB restrictions for USB-based SSH/accessories.
+
+Removes the USB restriction that blocks USB accessories (including SSH-over-USB)
+from accessing a locked iOS device. This is useful for:
+  - SSH over USB from a locked device (via dropbear)
+  - USB accessory communication without user unlock
+  - Development/research on A9+ devices
+
+Free alternative to "minaUSB patcher" (which has had reports of file deletion bugs).
+
+Requires:
+  - Device in SSH ramdisk with System volume mountable
+  - System volume read-write access via ramdisk
+  - Dropbear (optional, for SSH-over-USB after patching)
+  - Working libimobiledevice / SSH tunnel to ramdisk
+
+Subcommands:
+  check      Verify ramdisk capability and prerequisites
+  install    Run the guided install-usbpatchd.sh (interactive on device)
+  guide      Print manual installation steps
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).parent.parent
+USBPATCHD_DIR = TOOLKIT_ROOT / "tools" / "usbpatchd"
+INSTALL_SCRIPT = USBPATCHD_DIR / "install-usbpatchd.sh"
+
+
+def sh_out(*a, timeout=30):
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def cmd_check(args):
+    """Verify prerequisites for usbpatchd installation."""
+    print("[*] Checking usbpatchd prerequisites...")
+    print("")
+    print("[*] Requirements:")
+    print("    1. Device in SSH ramdisk with System volume mountable")
+    print("    2. System volume read-write via ramdisk mount")
+    print("    3. libimobiledevice / SSH tunnel to ramdisk active")
+    print("    4. Device: A9 or newer (64-bit)")
+    print("")
+
+    if not INSTALL_SCRIPT.exists():
+        print(f"[-] Install script not found: {INSTALL_SCRIPT}")
+        return 1
+
+    print(f"[+] Install script found: {INSTALL_SCRIPT}")
+    print("[*] You should already have:")
+    print("    - SSHRD_Script (for building SSH ramdisk)")
+    print("    - Device in ramdisk with SSH access")
+    print("")
+    print("[*] Next: Boot into SSH ramdisk, then run:")
+    print("    hackit-usbpatchd install")
+
+    return 0
+
+
+def cmd_install(args):
+    """Run the interactive install-usbpatchd.sh script."""
+    if not INSTALL_SCRIPT.exists():
+        print(f"[-] Install script not found: {INSTALL_SCRIPT}")
+        return 1
+
+    print("[*] usbpatchd installation is semi-automated:")
+    print("    The script will prompt for manual commands to run on the device.")
+    print("")
+    print("[!] IMPORTANT: You must have:")
+    print("    1. SSH access to the ramdisk already working")
+    print("    2. System volume mounted read-write (usually via mount_rw)")
+    print("    3. Full shell access to the ramdisk")
+    print("")
+    read_input = input("Continue? [ y / N ] : ").strip().lower()
+    if read_input != "y":
+        print("[*] Skipped.")
+        return 0
+
+    print(f"[*] Running {INSTALL_SCRIPT}")
+    subprocess.run(["bash", str(INSTALL_SCRIPT)])
+
+    return 0
+
+
+def cmd_guide(args):
+    """Print manual installation steps."""
+    print("[*] Manual usbpatchd installation steps:")
+    print("")
+    print("1. Boot into SSH ramdisk capable of mounting System volume:")
+    print("   - Use SSHRD_Script (hackit bypass --method sshrd)")
+    print("   - Or use Legacy-iOS-Kit ramdisk path")
+    print("")
+    print("2. Mount System volume read-write:")
+    print("   ssh root@localhost -p 2222 mount_rw")
+    print("")
+    print("3. Copy usbpatchd files to device:")
+    print(f"   scp -P 2222 -r {USBPATCHD_DIR}/root/* root@localhost:/")
+    print("")
+    print("4. Install launchd plist:")
+    print("   ssh root@localhost -p 2222 launchctl load /Library/LaunchDaemons/com.apple.usbpatchd.plist")
+    print("")
+    print("5. Reboot device or manually trigger usbpatchd:")
+    print("   ssh root@localhost -p 2222 /usr/libexec/usbpatchd.sh")
+    print("")
+    print("[*] After patch is applied, USB restrictions are lifted.")
+    print("[*] SSH-over-USB (via dropbear) can then be used from USB.")
+    print("")
+
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-usbpatchd", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="Verify prerequisites").set_defaults(fn=cmd_check)
+    sub.add_parser("install", help="Run guided install-usbpatchd.sh").set_defaults(fn=cmd_install)
+    sub.add_parser("guide", help="Print manual installation steps").set_defaults(fn=cmd_guide)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

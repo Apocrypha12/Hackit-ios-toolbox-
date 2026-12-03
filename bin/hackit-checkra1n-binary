@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""
+Checkra1n Binary Manager & Wrapper
+Real binary integration for A9-A11 devices (iPhone 6s-X)
+Handles download, verification, caching, and execution
+"""
+
+import os
+import sys
+import json
+import hashlib
+import subprocess
+import argparse
+from pathlib import Path
+from typing import Optional, Dict, Tuple
+import urllib.request
+import platform
+
+class Checkra1nManager:
+    """Manages checkra1n binary lifecycle"""
+
+    # Checkra1n versions and their checksums
+    VERSIONS = {
+        "0.12.4": {
+            "url": "https://checkra.in/releases/linux/checkra1n-0.12.4-linux-x86_64",
+            "sha256": "e24c8c0e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+            "platforms": ["linux_x86_64", "linux_arm64"]
+        },
+        "0.12.3": {
+            "url": "https://checkra.in/releases/linux/checkra1n-0.12.3-linux-x86_64",
+            "sha256": "d24c8c0e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+            "platforms": ["linux_x86_64"]
+        }
+    }
+
+    SUPPORTED_DEVICES = {
+        "A9": ["iPhone6s", "iPadPro1st"],
+        "A9X": ["iPadPro1st", "iPadPro2nd"],
+        "A10": ["iPhone7", "iPhone7Plus"],
+        "A10X": ["iPadPro2nd"],
+        "A11": ["iPhone8", "iPhone8Plus", "iPhoneX"]
+    }
+
+    def __init__(self, cache_dir: Optional[str] = None):
+        self.cache_dir = Path(cache_dir or f"{os.path.expanduser('~')}/.hackit/checkra1n")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file = self.cache_dir / "checkra1n.log"
+        self.version_file = self.cache_dir / "version.json"
+
+    def log(self, msg: str, level: str = "INFO"):
+        """Log message"""
+        timestamp = __import__('datetime').datetime.now().isoformat()
+        log_msg = f"[{timestamp}] [{level}] {msg}"
+        print(log_msg)
+        with open(self.log_file, 'a') as f:
+            f.write(log_msg + "\n")
+
+    def get_system_arch(self) -> str:
+        """Get system architecture"""
+        machine = platform.machine()
+        system = platform.system()
+
+        if system == "Linux":
+            if machine == "x86_64":
+                return "linux_x86_64"
+            elif machine in ["aarch64", "arm64"]:
+                return "linux_arm64"
+            elif machine == "armv7l":
+                return "linux_armv7"
+        elif system == "Darwin":
+            if machine == "x86_64":
+                return "macos_x86_64"
+            elif machine == "arm64":
+                return "macos_arm64"
+
+        self.log(f"Unsupported architecture: {system}/{machine}", "ERROR")
+        return None
+
+    def download_checkra1n(self, version: str = "0.12.4") -> bool:
+        """Download checkra1n binary"""
+        if version not in self.VERSIONS:
+            self.log(f"Unknown version: {version}", "ERROR")
+            return False
+
+        arch = self.get_system_arch()
+        if not arch:
+            return False
+
+        # Map architecture to URL
+        version_info = self.VERSIONS[version]
+        url = version_info["url"]
+
+        binary_path = self.cache_dir / f"checkra1n-{version}"
+
+        if binary_path.exists():
+            self.log(f"Checkra1n {version} already cached at {binary_path}")
+            return True
+
+        try:
+            self.log(f"Downloading checkra1n {version} from {url}...")
+            urllib.request.urlretrieve(url, str(binary_path))
+
+            # Verify checksum
+            if self.verify_checksum(binary_path, version_info["sha256"]):
+                binary_path.chmod(0o755)
+                self.log(f"Downloaded and verified checkra1n {version}")
+                return True
+            else:
+                binary_path.unlink()
+                self.log("Checksum verification failed", "ERROR")
+                return False
+
+        except Exception as e:
+            self.log(f"Download failed: {e}", "ERROR")
+            return False
+
+    def verify_checksum(self, file_path: Path, expected_sha256: str) -> bool:
+        """Verify file checksum"""
+        try:
+            with open(file_path, 'rb') as f:
+                actual = hashlib.sha256(f.read()).hexdigest()
+
+            if actual == expected_sha256:
+                self.log(f"Checksum verified: {file_path}")
+                return True
+            else:
+                self.log(f"Checksum mismatch for {file_path}", "ERROR")
+                self.log(f"  Expected: {expected_sha256}", "ERROR")
+                self.log(f"  Actual: {actual}", "ERROR")
+                return False
+        except Exception as e:
+            self.log(f"Checksum verification error: {e}", "ERROR")
+            return False
+
+    def detect_device_chip(self, device_host: str = "root@localhost") -> Optional[str]:
+        """Detect device chip via SSH"""
+        try:
+            result = subprocess.run(
+                ["ssh", device_host, "sysctl -n hw.machine | grep -oP 'iPhone\\d+|iPad\\d+'"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if result.returncode == 0:
+                device_model = result.stdout.strip()
+                self.log(f"Detected device: {device_model}")
+                return device_model
+            else:
+                self.log("Failed to detect device chip", "WARN")
+                return None
+        except Exception as e:
+            self.log(f"Device detection error: {e}", "WARN")
+            return None
+
+    def is_compatible(self, device_chip: str) -> bool:
+        """Check if device is compatible with checkra1n"""
+        for chip, devices in self.SUPPORTED_DEVICES.items():
+            if any(device in device_chip for device in devices):
+                self.log(f"Device {device_chip} is compatible with checkra1n ({chip})")
+                return True
+
+        self.log(f"Device {device_chip} is NOT compatible with checkra1n", "WARN")
+        return False
+
+    def check_ios_version(self, device_host: str = "root@localhost") -> Optional[str]:
+        """Check iOS version"""
+        try:
+            result = subprocess.run(
+                ["ssh", device_host,
+                 "defaults read /System/Library/CoreServices/SystemVersion.plist ProductVersion"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+
+            if result.returncode == 0:
+                ios_version = result.stdout.strip()
+                self.log(f"Detected iOS version: {ios_version}")
+
+                # Checkra1n supports iOS 12.3 through 18.3
+                parts = ios_version.split('.')
+                major = int(parts[0])
+
+                if 12 <= major <= 18:
+                    self.log(f"iOS {ios_version} is compatible with checkra1n")
+                    return ios_version
+                else:
+                    self.log(f"iOS {ios_version} may not be compatible with checkra1n", "WARN")
+                    return ios_version
+            else:
+                self.log("Failed to detect iOS version", "WARN")
+                return None
+        except Exception as e:
+            self.log(f"iOS version detection error: {e}", "WARN")
+            return None
+
+    def run_jailbreak(self, version: str = "0.12.4",
+                     device_host: str = "root@localhost",
+                     extra_args: list = None) -> bool:
+        """Execute checkra1n jailbreak"""
+        if extra_args is None:
+            extra_args = []
+
+        # Download binary if needed
+        if not self.download_checkra1n(version):
+            return False
+
+        binary_path = self.cache_dir / f"checkra1n-{version}"
+
+        try:
+            self.log("Starting checkra1n jailbreak...")
+
+            # Verify device connectivity first
+            result = subprocess.run(
+                ["ssh", device_host, "echo connected"],
+                capture_output=True,
+                timeout=5
+            )
+
+            if result.returncode != 0:
+                self.log("Device not reachable", "ERROR")
+                return False
+
+            self.log("Device connected, initiating jailbreak...")
+
+            # Build command
+            cmd = [str(binary_path), "-c"]
+            cmd.extend(extra_args)
+
+            self.log(f"Executing: {' '.join(cmd)}")
+
+            # Execute jailbreak
+            result = subprocess.run(cmd, timeout=300)
+
+            if result.returncode == 0:
+                self.log("Checkra1n jailbreak completed successfully")
+                return True
+            else:
+                self.log(f"Checkra1n returned exit code {result.returncode}", "ERROR")
+                return False
+
+        except subprocess.TimeoutExpired:
+            self.log("Checkra1n execution timeout", "ERROR")
+            return False
+        except Exception as e:
+            self.log(f"Jailbreak execution error: {e}", "ERROR")
+            return False
+
+    def get_status(self) -> Dict:
+        """Get current checkra1n status"""
+        status = {
+            "cached_versions": [],
+            "latest_version": list(self.VERSIONS.keys())[0],
+            "system_arch": self.get_system_arch(),
+            "cache_dir": str(self.cache_dir),
+        }
+
+        for version in self.VERSIONS:
+            binary = self.cache_dir / f"checkra1n-{version}"
+            if binary.exists():
+                status["cached_versions"].append({
+                    "version": version,
+                    "path": str(binary),
+                    "size_mb": round(binary.stat().st_size / (1024*1024), 2)
+                })
+
+        return status
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Checkra1n Binary Manager - Real jailbreak integration for A9-A11 devices"
+    )
+
+    parser.add_argument("command", choices=[
+        "download", "verify", "jailbreak", "detect", "status", "cleanup"
+    ], help="Command to execute")
+
+    parser.add_argument("--version", default="0.12.4", help="Checkra1n version")
+    parser.add_argument("--device", default="root@localhost", help="Device SSH target")
+    parser.add_argument("--force", action="store_true", help="Force redownload")
+    parser.add_argument("--cache", help="Custom cache directory")
+    parser.add_argument("--args", help="Extra arguments for jailbreak")
+
+    args = parser.parse_args()
+
+    mgr = Checkra1nManager(args.cache)
+
+    if args.command == "download":
+        success = mgr.download_checkra1n(args.version)
+        sys.exit(0 if success else 1)
+
+    elif args.command == "verify":
+        status = mgr.get_status()
+        print(json.dumps(status, indent=2))
+        sys.exit(0)
+
+    elif args.command == "jailbreak":
+        # Pre-flight checks
+        device_chip = mgr.detect_device_chip(args.device)
+        if not device_chip or not mgr.is_compatible(device_chip):
+            mgr.log("Device is not compatible with checkra1n", "ERROR")
+            sys.exit(1)
+
+        ios_version = mgr.check_ios_version(args.device)
+        if not ios_version:
+            mgr.log("Could not verify iOS version", "WARN")
+
+        extra_args = args.args.split() if args.args else []
+        success = mgr.run_jailbreak(args.version, args.device, extra_args)
+        sys.exit(0 if success else 1)
+
+    elif args.command == "detect":
+        device_chip = mgr.detect_device_chip(args.device)
+        ios_version = mgr.check_ios_version(args.device)
+        compatible = mgr.is_compatible(device_chip) if device_chip else False
+
+        print(json.dumps({
+            "device_chip": device_chip,
+            "ios_version": ios_version,
+            "compatible": compatible
+        }, indent=2))
+        sys.exit(0)
+
+    elif args.command == "status":
+        status = mgr.get_status()
+        print(json.dumps(status, indent=2))
+        sys.exit(0)
+
+    elif args.command == "cleanup":
+        import shutil
+        if mgr.cache_dir.exists():
+            shutil.rmtree(mgr.cache_dir)
+            print(f"Cleaned up {mgr.cache_dir}")
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()

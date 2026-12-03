@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""
+hackit-trollstore -- TrollStore install / management on iOS 14-17.0.
+
+TrollStore is a permanent app-installer that survives reboots on
+supported iOS versions. Uses CoreTrust-class code-signing bugs to
+install unsigned apps permanently -- Apple has closed the bug this
+relies on for good as of iOS 17.0.1 (confirmed via upstream's own
+README, checked 2026-09-03: "17.0.1 and later will never be
+supported unless a new CoreTrust bug is found").
+
+This tool supports three install paths:
+
+  install-jailbroken     Install via SSH on a palera1n/checkra1n-
+                         jailbroken device (fastest, most reliable).
+                         iOS 14.0-16.6.1.
+  install-trollhelper    Serve the trollhelperOTA payload locally so
+                         you can install TrollStore from an unjail-
+                         broken iOS 14-15.4.1 device via Safari.
+  install-restore        iOS 17.0 EXACT builds only (21A326/21A327/
+                         21A329/21A331). Vendors and runs
+                         JJTech0130/TrollRestore, which uses the
+                         "sparserestore" backup-restore technique
+                         (CVE-2024-44252) to drop TrollHelper into a
+                         system app slot -- no jailbreak needed.
+                         Talks to the device via pymobiledevice3
+                         (Linux-compatible despite upstream's
+                         Mac/Windows-focused docs).
+
+  update                 Update an already-installed TrollStore.
+  list-repos             Show curated TrollStore repos.
+  install-app <ipa>      Push an IPA to /var/mobile/Containers/... and
+                         call trollstorehelper to install it.
+  uninstall              Remove TrollStore from the device.
+
+Compatibility:
+  * iOS 14.0-15.4.1   -> trollhelperOTA install (no jailbreak needed)
+  * iOS 14.0-16.6.1   -> jailbroken install (via TrollHelper)
+  * iOS 17.0 (exact)  -> install-restore (TrollRestore/sparserestore)
+  * iOS 17.0.1+, 18.x, 26.x -> NOT supported, permanently (per upstream)
+"""
+from __future__ import annotations
+import argparse, http.server, os, socketserver, subprocess, sys, threading, time
+from pathlib import Path
+from urllib.request import urlretrieve
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+TS_DIR       = TOOLKIT_ROOT / "trollstore"
+TS_LATEST    = "https://github.com/opa334/TrollStore/releases/latest/download/"
+
+TROLLRESTORE_DIR  = TOOLKIT_ROOT / "tools" / "TrollRestore"
+TROLLRESTORE_REPO = "https://github.com/JJTech0130/TrollRestore.git"
+
+REPOS = [
+    ("Havoc",            "https://havoc.app"),
+    ("Chariz",           "https://repo.chariz.com"),
+    ("Odyssey",          "https://repo.theodyssey.dev"),
+    ("Twickd",           "https://repo.twickd.com"),
+    ("BigBoss",          "http://apt.thebigboss.org/repofiles/cydia/"),
+]
+
+def sh(*a, capture=False, timeout=None):
+    if capture:
+        r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    return subprocess.run(list(a), timeout=timeout).returncode
+
+def get_tar():
+    TS_DIR.mkdir(exist_ok=True)
+    p = TS_DIR / "TrollStore.tar"
+    if p.exists() and p.stat().st_size > 100_000: return p
+    url = TS_LATEST + "TrollStore.tar"
+    print(f"[*] Downloading TrollStore.tar from GitHub release...")
+    urlretrieve(url, str(p))
+    print(f"[+] Saved {p} ({p.stat().st_size} bytes)")
+    return p
+
+def open_ssh():
+    for port, pwd in [("22","alpine"),("44","alpine")]:
+        subprocess.run(["pkill","-f","iproxy 2222"],
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc,_,_ = sh("sshpass","-p",pwd,"ssh",
+            "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+            "-p","2222","root@localhost","true", capture=True)
+        if rc == 0: return port, pwd, proc
+        proc.terminate()
+    return None
+
+def norm_ver(v):
+    """Parse a dotted iOS version string into a padded 3-tuple for comparison."""
+    parts = [int(x) for x in v.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+def cmd_check_ios(args):
+    """Advisory: check the connected device's iOS version against TrollStore support."""
+    rc, out, _ = sh("ideviceinfo","-k","ProductVersion", capture=True, timeout=5)
+    if rc != 0: print("[-] No device"); return
+    ver = out.strip()
+    print(f"[*] Device iOS: {ver}")
+    try:
+        vt = norm_ver(ver)
+    except Exception:
+        print(f"[-] Could not parse iOS version '{ver}'."); return True
+
+    if vt == (17, 0, 0):
+        print("[+] iOS 17.0 -- supported via the TrollRestore/sparserestore")
+        print("    technique (CVE-2024-44252). Only exact iOS 17.0 builds")
+        print("    (21A326/21A327/21A329/21A331) work -- NOT 17.0.1+.")
+        print("[+] Run: sudo hackit-trollstore install-restore")
+        return False
+    if (14, 0, 0) <= vt <= (15, 4, 1):
+        print("[+] Fully supported. Try install-trollhelper or install-jailbroken.")
+        return False
+    if (14, 0, 0) <= vt <= (16, 6, 1):
+        print("[+] Supported via jailbroken install path (install-jailbroken).")
+        return False
+    print(f"[-] iOS {ver} is NOT supported by TrollStore.")
+    if vt >= (17, 0, 1):
+        print("    Apple permanently killed the CoreTrust-class bug this needs")
+        print("    in iOS 17.0.1. Per upstream: 'will never be supported unless")
+        print("    a new CoreTrust bug is found.' Nothing here will work.")
+    else:
+        print("    Version isn't in any known-supported range.")
+    return True
+
+def cmd_install_jb(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root for USB access."); sys.exit(1)
+    if cmd_check_ios(None): sys.exit(1)
+    tar = get_tar()
+    tunnel = open_ssh()
+    if not tunnel: print("[-] No SSH."); sys.exit(1)
+    port, pwd, proc = tunnel
+    try:
+        print("[*] Pushing TrollStore.tar to device...")
+        sh("sshpass","-p",pwd,"scp","-o","StrictHostKeyChecking=no","-P","2222",
+           str(tar),"root@localhost:/tmp/TrollStore.tar")
+        print("[*] Extracting and installing on device...")
+        script = ("cd /tmp && tar xf TrollStore.tar && "
+                  "./persistencehelper && "
+                  "./TrollHelper install || "
+                  "./TrollStore install")
+        sh("sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+           "-p","2222","root@localhost", script)
+        print("[+] TrollStore install script sent. Check the device home screen.")
+    finally:
+        proc.terminate()
+
+def cmd_install_trollhelper(args):
+    """Serve trollhelperOTA on localhost so you can install from Safari."""
+    ota_url = TS_LATEST + "TrollHelperOTA.tipa"
+    ota_file = TS_DIR / "TrollHelperOTA.tipa"
+    if not ota_file.exists():
+        print(f"[*] Downloading TrollHelperOTA...")
+        urlretrieve(ota_url, str(ota_file))
+
+    port = args.port
+    print(f"[*] Serving from {TS_DIR}/ on http://0.0.0.0:{port}/")
+    print(f"    Get your machine's LAN IP with: ip a")
+    print(f"    On the iOS device Safari, visit:")
+    print(f"      itms-services://?action=downloadmanifest&url="
+          f"http://<YOUR_IP>:{port}/manifest.plist")
+    # Emit a manifest.plist that points to the OTA file
+    manifest = f"""<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict>
+<key>kind</key><string>software-package</string>
+<key>url</key><string>http://REPLACE_ME:{port}/TrollHelperOTA.tipa</string>
+</dict></array>
+<key>metadata</key><dict>
+<key>bundle-identifier</key><string>com.opa334.TrollHelperOTA</string>
+<key>bundle-version</key><string>1.0</string>
+<key>kind</key><string>software</string>
+<key>title</key><string>TrollHelper</string>
+</dict></dict></array></dict></plist>"""
+    (TS_DIR / "manifest.plist").write_text(manifest)
+    print(f"[!] Edit {TS_DIR}/manifest.plist and replace REPLACE_ME with your LAN IP")
+
+    os.chdir(str(TS_DIR))
+    class QH(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a, **k): pass
+    with socketserver.TCPServer(("0.0.0.0", port), QH) as srv:
+        try: srv.serve_forever()
+        except KeyboardInterrupt: pass
+
+def cmd_install_restore(args):
+    """iOS 17.0 (exact builds only): install via TrollRestore's sparserestore
+    technique (CVE-2024-44252). No jailbreak needed. Vendors
+    JJTech0130/TrollRestore into tools/TrollRestore on first use."""
+    if cmd_check_ios(None):
+        sys.exit(1)
+    if not (TROLLRESTORE_DIR / "trollstore.py").exists():
+        print(f"[*] Cloning TrollRestore into {TROLLRESTORE_DIR}...")
+        TROLLRESTORE_DIR.parent.mkdir(parents=True, exist_ok=True)
+        rc = sh("git", "clone", "--depth=1", TROLLRESTORE_REPO, str(TROLLRESTORE_DIR))
+        if rc != 0:
+            print("[-] Clone failed."); sys.exit(1)
+    print("[*] Installing TrollRestore's Python deps (pymobiledevice3, sparserestore, ...)...")
+    rc = sh(sys.executable, "-m", "pip", "install", "-q", "-r",
+            str(TROLLRESTORE_DIR / "requirements.txt"))
+    if rc != 0:
+        print("[-] pip install failed."); sys.exit(1)
+    print("[*] Launching TrollRestore. It runs interactively -- it will ask you")
+    print("    to pick a removable system app to replace with TrollHelper.")
+    subprocess.run([sys.executable, "trollstore.py"], cwd=str(TROLLRESTORE_DIR))
+
+def cmd_list_repos(args):
+    print(f"{'Repo':<15} URL")
+    for n, u in REPOS: print(f"{n:<15} {u}")
+    print("\nAdd these URLs in TrollStore -> Sources -> +")
+
+def cmd_install_app(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    p = Path(args.ipa)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    tunnel = open_ssh()
+    if not tunnel: sys.exit(1)
+    port, pwd, proc = tunnel
+    try:
+        sh("sshpass","-p",pwd,"scp","-o","StrictHostKeyChecking=no",
+           "-P","2222", str(p), f"root@localhost:/tmp/{p.name}")
+        sh("sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+           "-p","2222","root@localhost",
+           f"trollstorehelper install-ipa /tmp/{p.name}")
+    finally: proc.terminate()
+
+def cmd_uninstall(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    tunnel = open_ssh()
+    if not tunnel: sys.exit(1)
+    port, pwd, proc = tunnel
+    try:
+        sh("sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+           "-p","2222","root@localhost",
+           "trollstorehelper uninstall-trollstore")
+    finally: proc.terminate()
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-trollstore")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check").set_defaults(fn=cmd_check_ios)
+    sub.add_parser("install-jailbroken").set_defaults(fn=cmd_install_jb)
+    sub.add_parser("install-restore").set_defaults(fn=cmd_install_restore)
+    p = sub.add_parser("install-trollhelper")
+    p.add_argument("--port", type=int, default=8080); p.set_defaults(fn=cmd_install_trollhelper)
+    sub.add_parser("list-repos").set_defaults(fn=cmd_list_repos)
+    p = sub.add_parser("install-app"); p.add_argument("ipa"); p.set_defaults(fn=cmd_install_app)
+    sub.add_parser("uninstall").set_defaults(fn=cmd_uninstall)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

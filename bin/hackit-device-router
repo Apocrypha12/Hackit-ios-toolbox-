@@ -1,0 +1,268 @@
+#!/bin/bash
+#
+# iOS Hacktivation Toolkit - Device-Aware Router
+# Routes jailbreak/bypass operations based on device chip and iOS version
+# Supports: A5-A18 Pro, iOS 7-18.3+
+#
+# Usage: hackit-device-router [device-id] [operation]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DEVICE_DB="$TOOLKIT_DIR/data/devices/devices.json"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+source "$TOOLKIT_DIR/lib/hackit-recovery.sh"
+
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log_info() { echo -e "${CYAN}[*]${NC} $*"; }
+log_ok()   { echo -e "${GREEN}[+]${NC} $*"; }
+log_err()  { echo -e "${RED}[-]${NC} $*"; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $*"; }
+
+# Load device database
+load_device_db() {
+    if [ ! -f "$DEVICE_DB" ]; then
+        log_err "Device database not found: $DEVICE_DB"
+        return 1
+    fi
+    cat "$DEVICE_DB"
+}
+
+# Get device info by product identifier
+get_device_info() {
+    local identifier="$1"
+    load_device_db | jq -r ".devices[] | select(.identifier == \"$identifier\") | \"\(.name)|\(.chip)|\(.jailbreak_method)|\(.ios_max)\"" | head -1
+}
+
+# Get recommended jailbreak for device + iOS version
+get_recommended_jailbreak() {
+    local chip="$1"
+    local ios="$2"
+    local ios_major="${ios%%.*}"
+
+    case "$chip" in
+        A5|A5X|A6|A6X|A7)
+            if [ "$ios_major" -le 14 ]; then
+                echo "checkra1n"
+            else
+                echo "unsupported"
+            fi
+            ;;
+        A8|A8X|A9|A9X|A10|A10X|A11)
+            if [ "$ios_major" -ge 15 ]; then
+                echo "palera1n"
+            else
+                echo "checkra1n"
+            fi
+            ;;
+        A12|A12Z|A12X)
+            if [ "$ios_major" -le 17 ]; then
+                echo "dopamine"
+            elif [ "$ios_major" -ge 18 ]; then
+                echo "palera1n"
+            else
+                echo "dopamine"
+            fi
+            ;;
+        A13)
+            if [ "$ios_major" -le 17 ]; then
+                echo "dopamine"
+            else
+                echo "palera1n"
+            fi
+            ;;
+        A14|A14X)
+            if [ "$ios_major" -le 17 ]; then
+                echo "serotonin"
+            elif [ "$ios_major" -ge 18 ]; then
+                echo "rerain"
+            else
+                echo "serotonin"
+            fi
+            ;;
+        A15|A15X|A15Z)
+            if [ "$ios_major" -lt 16 ]; then
+                echo "serotonin"
+            elif [ "$ios_major" -le 17 ]; then
+                echo "rerain"
+            else
+                echo "palera1n"
+            fi
+            ;;
+        A16|A16X)
+            if [ "$ios_major" -le 17 ]; then
+                echo "rerain"
+            else
+                echo "palera1n"
+            fi
+            ;;
+        A17|A17X|A17Pro)
+            if [ "$ios_major" -lt 18 ]; then
+                echo "rerain"
+            else
+                echo "palera1n"
+            fi
+            ;;
+        A18|A18Pro)
+            echo "palera1n"
+            ;;
+        *)
+            echo "unknown"
+            ;;
+    esac
+}
+
+# Get tool binary path for jailbreak method
+get_tool_path() {
+    local method="$1"
+    case "$method" in
+        checkra1n)  echo "checkra1n" ;;
+        palera1n)   echo "$TOOLKIT_DIR/palera1n/palera1n" ;;
+        dopamine)   echo "$TOOLKIT_DIR/bin/hackit-dopamine" ;;
+        serotonin)  echo "$TOOLKIT_DIR/bin/hackit-serotonin" ;;
+        rerain)     echo "$TOOLKIT_DIR/bin/hackit-rerain" ;;
+        *)          echo "" ;;
+    esac
+}
+
+# Check if tool is available
+tool_available() {
+    local tool="$1"
+    if [ -z "$tool" ]; then
+        return 1
+    fi
+    if [[ "$tool" == /* ]]; then
+        [ -x "$tool" ] && return 0 || return 1
+    else
+        command -v "$tool" &>/dev/null && return 0 || return 1
+    fi
+}
+
+# Main router logic
+route_operation() {
+    local product_id="$1"
+    local operation="${2:-jailbreak}"
+
+    log_info "Looking up device: $product_id"
+
+    local dev_info
+    dev_info=$(get_device_info "$product_id")
+
+    if [ -z "$dev_info" ]; then
+        log_err "Device not found in database"
+        return 1
+    fi
+
+    local dev_name chip method ios_max
+    IFS='|' read -r dev_name chip method ios_max <<< "$dev_info"
+
+    log_ok "Device: $dev_name (Chip: $chip)"
+    log_info "Current iOS maximum: $ios_max"
+
+    # Get current iOS version from device
+    local current_ios
+    current_ios=$(ideviceinfo -u "$product_id" 2>/dev/null | awk '/^ProductVersion:/ {print $2}' || echo "")
+
+    if [ -z "$current_ios" ]; then
+        log_warn "Could not detect iOS version, assuming max: $ios_max"
+        current_ios="$ios_max"
+    fi
+
+    log_info "Detected iOS: $current_ios"
+
+    case "$operation" in
+        jailbreak)
+            log_info "Routing for jailbreak..."
+            local recommended_tool
+            recommended_tool=$(get_recommended_jailbreak "$chip" "$current_ios")
+
+            if [ "$recommended_tool" = "unsupported" ]; then
+                log_err "Device/iOS combination not supported for jailbreak"
+                return 1
+            fi
+
+            local tool_path
+            tool_path=$(get_tool_path "$recommended_tool")
+
+            if ! tool_available "$tool_path"; then
+                log_err "Recommended tool not available: $recommended_tool ($tool_path)"
+                log_info "Run option 1 (Complete Installation) to fetch tools"
+                return 1
+            fi
+
+            log_ok "Selected: $recommended_tool"
+            log_info "Executing: $tool_path"
+            "$tool_path" "$product_id"
+            ;;
+
+        icloud-bypass)
+            log_info "Routing for iCloud bypass..."
+            local ios_major="${current_ios%%.*}"
+
+            if [ "$ios_major" -le 13 ]; then
+                log_ok "Using mobileactivationd patch for iOS $ios_major"
+                "$TOOLKIT_DIR/bypass_scripts/mobileactivationd_12_4_7"
+            elif [ "$ios_major" -le 16 ]; then
+                log_ok "Using SSHRD ramdisk bypass for iOS $ios_major"
+                "$TOOLKIT_DIR/tools/SSHRD_Script/sshrd.sh"
+            else
+                log_warn "iOS 17+ bypass not fully implemented yet"
+                return 1
+            fi
+            ;;
+
+        device-info)
+            log_ok "Device Information:"
+            echo "  Name:              $dev_name"
+            echo "  Product ID:        $product_id"
+            echo "  Chip:              $chip"
+            echo "  iOS Version:       $current_ios"
+            echo "  Max iOS:           $ios_max"
+            echo "  Recommended JB:    $(get_recommended_jailbreak "$chip" "$current_ios")"
+            ;;
+
+        *)
+            log_err "Unknown operation: $operation"
+            return 1
+            ;;
+    esac
+}
+
+# Help text
+show_help() {
+    cat << 'EOF'
+iOS Hacktivation Toolkit - Device Router
+
+Usage: hackit-device-router [product-id] [operation]
+
+Operations:
+  jailbreak       - Route to appropriate jailbreak tool (default)
+  icloud-bypass   - Route to appropriate activation bypass
+  device-info     - Show device capabilities and recommendations
+
+Examples:
+  hackit-device-router iPhone10,3 jailbreak
+  hackit-device-router iPhone11,2 device-info
+  hackit-device-router iPhone13,2 icloud-bypass
+
+Device IDs: Use ideviceinfo to get ProductType
+EOF
+}
+
+# Entry point
+if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    show_help
+    exit 0
+fi
+
+route_operation "$@"

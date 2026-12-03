@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""
+hackit-ipa -- Download IPA files directly from the App Store.
+
+Wraps `ipatool` (majd/ipatool, Go) — the de-facto open-source tool for
+downloading IPAs with a real Apple ID. Auto-installs if missing.
+
+Subcommands:
+  login                    Interactive Apple ID login
+  search <query>           Search the App Store
+  download <bundle-id>     Download an IPA by bundle identifier
+  purchases                Show your Apple ID's purchased apps
+  install-ipatool          Download the ipatool binary
+
+All downloaded IPAs land in ./ipas/.
+"""
+import argparse, os, platform, shutil, subprocess, sys, tarfile, urllib.request
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+IPAS_DIR     = TOOLKIT_ROOT / "ipas"
+IPATOOL_DIR  = TOOLKIT_ROOT / "bin" / "vendored"
+IPATOOL_BIN  = IPATOOL_DIR / "ipatool"
+
+def install(args=None):
+    IPATOOL_DIR.mkdir(exist_ok=True)
+    arch = {"x86_64":"amd64","aarch64":"arm64","arm64":"arm64"}.get(
+        platform.machine(), "amd64")
+    url = (f"https://github.com/majd/ipatool/releases/latest/download/"
+           f"ipatool-2.1.4-linux-{arch}.tar.gz")
+    print(f"[*] Downloading ipatool for {arch}...")
+    tgz = IPATOOL_DIR / "ipatool.tgz"
+    try:
+        urllib.request.urlretrieve(url, str(tgz))
+    except Exception as e:
+        print(f"[-] Download failed: {e}")
+        print("    Get it manually from https://github.com/majd/ipatool/releases")
+        sys.exit(1)
+    with tarfile.open(tgz) as tf:
+        for m in tf.getmembers():
+            if m.name.endswith("ipatool"):
+                m.name = "ipatool"
+                tf.extract(m, str(IPATOOL_DIR))
+                break
+    tgz.unlink()
+    IPATOOL_BIN.chmod(0o755)
+    print(f"[+] Installed at {IPATOOL_BIN}")
+
+def ensure():
+    if not IPATOOL_BIN.exists(): install()
+
+def run(*args):
+    ensure()
+    IPAS_DIR.mkdir(exist_ok=True)
+    subprocess.run([str(IPATOOL_BIN)] + list(args), cwd=str(IPAS_DIR))
+
+def cmd_login(args):     run("auth","login","-e", args.email)
+def cmd_search(args):    run("search", args.query, "--limit", str(args.limit))
+def cmd_download(args):
+    ensure()
+    IPAS_DIR.mkdir(exist_ok=True)
+    subprocess.run([str(IPATOOL_BIN),"download",
+                    "-b", args.bundle_id,
+                    "--purchase",
+                    "-o", str(IPAS_DIR)])
+def cmd_purchases(args): run("purchase","list")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-ipa")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("install-ipatool").set_defaults(fn=install)
+    p = sub.add_parser("login"); p.add_argument("email"); p.set_defaults(fn=cmd_login)
+    p = sub.add_parser("search"); p.add_argument("query")
+    p.add_argument("--limit", type=int, default=10); p.set_defaults(fn=cmd_search)
+    p = sub.add_parser("download"); p.add_argument("bundle_id"); p.set_defaults(fn=cmd_download)
+    sub.add_parser("purchases").set_defaults(fn=cmd_purchases)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

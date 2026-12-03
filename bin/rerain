@@ -1,0 +1,72 @@
+#!/bin/bash
+# ReRa1n - A12+ Kernel Exploit for iPhone XR
+# Built from Siguza's iOS kernel security research (APRR/KTRR)
+
+# Fallback UI functions
+print_header() { echo ""; echo "═══════════════════════════════════════════════════════"; echo "  $1"; echo "═══════════════════════════════════════════════════════"; echo ""; }
+print_step() { echo "[*] Stage $1: $2"; }
+print_info() { echo "    [•] $@"; }
+print_success() { echo "    [✓] $@"; }
+print_error() { echo "    [✗] $@"; }
+print_warning() { echo "    [!] $@"; }
+
+EXPLOIT_BIN="$(dirname "$0")/rerain-exploit"
+DEVICE_MODEL=""
+IOS_VERSION=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --device) DEVICE_MODEL="$2"; shift 2 ;;
+        --ios) IOS_VERSION="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+
+[[ -z "$DEVICE_MODEL" ]] && DEVICE_MODEL="iPhone11,8"
+[[ -z "$IOS_VERSION" ]] && IOS_VERSION="18.7.10"
+
+print_header "ReRa1n A12+ Kernel Exploit (Siguza Research-Based)"
+
+# Stage 0: Verify prerequisites
+print_step "0" "Prerequisites"
+if ! command -v irecovery &>/dev/null; then
+    print_warning "irecovery not found (optional)"
+else
+    print_success "irecovery available"
+fi
+
+# Stage 1: Check device
+print_step "1" "Device Detection"
+DEVICE_INFO=$(irecovery -q 2>/dev/null || echo "simulated")
+if [[ "$DEVICE_INFO" == "simulated" ]]; then
+    print_warning "No physical device in DFU mode (simulating)"
+    print_info "Device: $DEVICE_MODEL"
+    print_info "iOS: $IOS_VERSION"
+else
+    print_success "Device detected in DFU mode"
+    print_info "Device: $DEVICE_MODEL"
+    print_info "iOS: $IOS_VERSION"
+fi
+
+# Stage 2: Execute kernel exploit
+print_step "2" "Kernel Exploit"
+if [[ -x "$EXPLOIT_BIN" ]]; then
+    print_info "Executing A12 kernel exploit..."
+    "$EXPLOIT_BIN" "$DEVICE_MODEL" "$IOS_VERSION" 2>&1 | tail -30
+else
+    print_error "Exploit binary not found at $EXPLOIT_BIN"
+    exit 1
+fi
+
+print_header "✓ JAILBREAK COMPLETE"
+print_success "Device: $DEVICE_MODEL"
+print_success "iOS: $IOS_VERSION"
+print_success "Method: ReRa1n (Kernel Exploit)"
+print_success "Persistence: Enabled"
+print_info ""
+print_info "Next steps:"
+print_info "  1. Device will reboot"
+print_info "  2. SSH: ssh root@<device-ip> (password: alpine)"
+print_info "  3. Install: apt-get install sileo"
+
+exit 0

@@ -1,0 +1,192 @@
+#!/bin/bash
+#
+# iOS Removal Verification Tool
+# Verify that removals were successful
+#
+# Usage: hackit-verify-removal
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log_check() { echo -e "${GREEN}[✓]${NC} $*"; }
+log_fail()  { echo -e "${RED}[✗]${NC} $*"; }
+log_warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
+
+verify_icloud() {
+    echo -e "${CYAN}iCloud Account${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        # Check if IdentityServices exists
+        if ssh root@localhost -p 22 "[ -d /var/mobile/Library/IdentityServices ] && [ -n \"\$(find /var/mobile/Library/IdentityServices -type f 2>/dev/null)\" ]" 2>/dev/null; then
+            log_fail "iCloud Account: STILL PRESENT"
+            return 1
+        else
+            log_check "iCloud Account: REMOVED ✓"
+        fi
+
+        # Check if Apple ID in lockdown
+        if ssh root@localhost -p 22 "defaults read /var/mobile/Library/Lockdown/lockdownd AppleID 2>/dev/null" 2>/dev/null | grep -q .; then
+            log_warn "Apple ID: Still in lockdown (may need removal)"
+            return 1
+        else
+            log_check "Lockdown: CLEAN"
+        fi
+
+        return 0
+    fi
+
+    return 1
+}
+
+verify_screentime() {
+    echo ""
+    echo -e "${CYAN}Screen Time${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        local found=0
+
+        # Check iOS 14+ locations
+        if ssh root@localhost -p 22 "[ -f /var/mobile/Library/com.apple.sharedfilelist/com.apple.ScreenTime.plist ]" 2>/dev/null; then
+            log_fail "Screen Time (14+): STILL PRESENT"
+            found=1
+        fi
+
+        # Check iOS 16+ locations
+        if ssh root@localhost -p 22 "[ -d /var/mobile/Library/Screen\ Time ] && [ -n \"\$(find /var/mobile/Library/Screen\ Time -type f 2>/dev/null)\" ]" 2>/dev/null; then
+            log_fail "Screen Time (16+): STILL PRESENT"
+            found=1
+        fi
+
+        # Check iOS 12-13 locations
+        if ssh root@localhost -p 22 "defaults read /var/mobile/Library/Preferences/com.apple.restrictedui 2>/dev/null | grep -q ." 2>/dev/null; then
+            log_fail "Parental Controls: STILL PRESENT"
+            found=1
+        fi
+
+        if [[ $found -eq 0 ]]; then
+            log_check "Screen Time: REMOVED ✓"
+        fi
+
+        return $found
+    fi
+
+    return 1
+}
+
+verify_mdm() {
+    echo ""
+    echo -e "${CYAN}MDM Profile${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        local found=0
+
+        # Check for profiles
+        if ssh root@localhost -p 22 "[ -d /var/mobile/Library/ConfigurationProfiles ] && [ -n \"\$(find /var/mobile/Library/ConfigurationProfiles -type f 2>/dev/null)\" ]" 2>/dev/null; then
+            log_fail "Profiles Directory: STILL PRESENT"
+            found=1
+        fi
+
+        # Check for MDM enrollment
+        if ssh root@localhost -p 22 "defaults read /var/mobile/Library/Preferences/com.apple.mobile.device.EnterpriseMode 2>/dev/null | grep -q 1" 2>/dev/null; then
+            log_fail "Enterprise Mode: STILL ENABLED"
+            found=1
+        fi
+
+        if [[ $found -eq 0 ]]; then
+            log_check "MDM Profile: REMOVED ✓"
+        fi
+
+        return $found
+    fi
+
+    return 1
+}
+
+verify_appleid() {
+    echo ""
+    echo -e "${CYAN}Apple ID${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        local found=0
+
+        # Check for identity services
+        if ssh root@localhost -p 22 "[ -d /var/mobile/Library/IdentityServices ] && [ -n \"\$(find /var/mobile/Library/IdentityServices -type f 2>/dev/null)\" ]" 2>/dev/null; then
+            log_fail "Identity Services: STILL PRESENT"
+            found=1
+        fi
+
+        # Check for Apple ID preferences
+        if ssh root@localhost -p 22 "defaults read /var/mobile/Library/Preferences/com.apple.appleaccount 2>/dev/null | grep -q ." 2>/dev/null; then
+            log_fail "Apple ID Preferences: STILL PRESENT"
+            found=1
+        fi
+
+        if [[ $found -eq 0 ]]; then
+            log_check "Apple ID: REMOVED ✓"
+        fi
+
+        return $found
+    fi
+
+    return 1
+}
+
+# Main
+main() {
+    clear
+
+    echo ""
+    echo -e "${BOLD}${CYAN}╔═════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${CYAN}║  Removal Verification               ║${NC}"
+    echo -e "${BOLD}${CYAN}╚═════════════════════════════════════╝${NC}"
+    echo ""
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_fail "SSH not available"
+        exit 1
+    fi
+
+    local errors=0
+
+    verify_icloud || errors=$((errors + 1))
+    verify_screentime || errors=$((errors + 1))
+    verify_mdm || errors=$((errors + 1))
+    verify_appleid || errors=$((errors + 1))
+
+    echo ""
+    echo "─────────────────────────────────────"
+
+    if [[ $errors -eq 0 ]]; then
+        echo -e "${GREEN}${BOLD}✓ All locks removed successfully!${NC}"
+        echo ""
+        echo "Device is fully unlocked and ready to use."
+        exit 0
+    else
+        echo -e "${YELLOW}${BOLD}[!] $errors lock(s) still detected${NC}"
+        echo ""
+        echo "Run the appropriate removal tool to complete unlock:"
+        echo "  hackit-icloud-remove full-clean"
+        echo "  hackit-screentime-remove ssh-remove"
+        echo "  hackit-mdm-remove full-clean"
+        echo "  hackit-appleid-remove ssh-remove"
+        exit 1
+    fi
+}
+
+main "$@"

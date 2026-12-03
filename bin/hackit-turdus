@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""
+hackit-turdus -- guided A9/A9X/A10/A10X tethered downgrade via turdus_merula,
+closing the iCloud-bypass gap on checkm8 devices stuck on iOS 16.1+.
+
+Why this exists: tools/SSHRD_Script's Linux port cannot build an iOS 16.1+
+ramdisk at all (needs macOS's hdiutil for a step nobody ported -- see the
+2026-09-03 fixes in sshrd.sh's ERR_HANDLER/pipefail bugs), and
+Legacy-iOS-Kit deliberately steers checkm8-capable iPads (iPad6,x/iPad7,x)
+away from its own SSH Ramdisk flow on iOS 16.6-16.7.x toward turdus_merula
+instead (see its device_checkm8ipad-gated menu logic). So on Linux, a
+checkm8 device already updated past iOS 16.1 had NO working ramdisk-based
+bypass path in this toolkit -- this tool closes that gap.
+
+It downgrades the device (TETHERED -- needs this computer connected on
+every boot until real SHSH blobs exist for the target version) to
+whichever iOS version this toolkit already has a working mobileactivationd
+bypass script for (bypass_scripts/mobileactivationd_12_4_7 or _13_x). Once
+it boots, run that bypass script as normal (see `next-steps`).
+
+THIS IS NOT FULLY AUTOMATED, DELIBERATELY. The underlying SEP exploit
+(turdus_merula's --get-shcblock/--get-pteblock) is a timing-sensitive race
+condition that, in real-hardware testing on 2026-09-03, succeeded on
+roughly 1 in 4 attempts and needed a human to redo the DFU-entry button
+sequence each retry. Faking a one-shot "just works" pipeline here would be
+actively misleading. Each subcommand does one real step and tells you what
+to do next; run them in order, retrying individual steps as needed.
+
+Subcommands:
+  check            Report whether the connected device's chip is in
+                   turdus_merula's supported range (A9/A9X/A10/A10X).
+  fetch            Download+verify turdus_merula from sep.lol if missing.
+  target-version   Pick the iOS version to downgrade to (whichever this
+                   toolkit has a bundled bypass script for AND was
+                   actually released for this device).
+  download         Download the target IPSW (multi-GB -- confirms size
+                   first).
+  pwn-dfu          Wrapper for `turdusra1n -D`. Device must already be in
+                   plain DFU mode. If it needs the interactive
+                   button-timing helper, run this command yourself
+                   directly instead of through another tool.
+  get-shcblock     Step 1/3 of the SEP exploit (needs pwned DFU).
+  get-pteblock     Step 2/3 (needs pwned DFU again -- re-run pwn-dfu).
+  restore          Step 3/3: the actual tethered downgrade restore.
+  next-steps       Print what to run once the device has booted.
+
+Sources: https://sep.lol/ (turdus merula usage docs), verified against
+this device's real 2026-09-03 iPad6,4/iOS 13.7 downgrade attempt.
+"""
+import argparse, json, re, subprocess, sys
+from pathlib import Path
+from urllib.request import urlopen
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+IPSW_CACHE   = TOOLKIT_ROOT / ".ipsw_cache"
+TURDUS_DIR   = TOOLKIT_ROOT / "tools" / "turdus_merula"
+TURDUS_MERULA = TURDUS_DIR / "bin" / "turdus_merula"
+TURDUSRA1N    = TURDUS_DIR / "bin" / "turdusra1n"
+
+TURDUS_URL  = "https://sep.lol/files/releases/v1.3r3/92e743ea87b3286aad9f24699ef6344f5eb12c9200a55733d4ad174563bc406182f499a8bb8950623d382fdfad504543/turdus_m3rula_v1.3_1fc7203b_linux-amd64.tar.gz"
+TURDUS_SHA384 = "92e743ea87b3286aad9f24699ef6344f5eb12c9200a55733d4ad174563bc406182f499a8bb8950623d382fdfad504543"
+
+SUPPORTED_CHIPS = {"A9", "A9X", "A10", "A10X"}
+
+# Bundled mobileactivationd bypass scripts this toolkit already has,
+# in preference order -- (candidate iOS versions to try, bypass_scripts dir).
+# "13.x" means: use whatever the highest actually-released 13.x build is
+# for this exact device (the bundled binary isn't 13.7-specific).
+BYPASS_TARGETS = [
+    ("12.4.7", "mobileactivationd_12_4_7"),
+    ("13.x",   "mobileactivationd_13_x"),
+]
+
+
+def sh(*a, timeout=None):
+    return subprocess.run(list(a), timeout=timeout).returncode
+
+
+def sh_out(*a, timeout=10):
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def get_profile():
+    rc, out, err = sh_out(str(TOOLKIT_ROOT / "bin" / "hackit-profile"), "--json-only", timeout=60)
+    if rc != 0:
+        print(f"[-] hackit-profile failed: {err}")
+        sys.exit(1)
+    return json.loads(out)
+
+
+DEVICE_MAP = {
+    # A9
+    "iPhone8,1": ("iPhone 6s", "A9"),
+    "iPhone8,2": ("iPhone 6s Plus", "A9"),
+    "iPhone8,4": ("iPhone SE (1st gen)", "A9"),
+    "iPad6,11":  ("iPad (5th gen)", "A9"),
+    "iPad6,12":  ("iPad (5th gen)", "A9"),
+    # A9X
+    "iPad6,3":   ("iPad Pro 9.7-inch", "A9X"),
+    "iPad6,4":   ("iPad Pro 9.7-inch", "A9X"),
+    "iPad6,7":   ("iPad Pro 12.9-inch (1st gen)", "A9X"),
+    "iPad6,8":   ("iPad Pro 12.9-inch (1st gen)", "A9X"),
+    # A10
+    "iPhone9,1": ("iPhone 7", "A10"),
+    "iPhone9,2": ("iPhone 7 Plus", "A10"),
+    "iPhone9,3": ("iPhone 7", "A10"),
+    "iPhone9,4": ("iPhone 7 Plus", "A10"),
+    "iPad7,5":   ("iPad (6th gen)", "A10"),
+    "iPad7,6":   ("iPad (6th gen)", "A10"),
+    "iPad7,11":  ("iPad (7th gen)", "A10"),
+    "iPad7,12":  ("iPad (7th gen)", "A10"),
+    "iPod9,1":   ("iPod touch (7th gen)", "A10"),
+    # A10X
+    "iPad7,1":   ("iPad Pro 12.9-inch (2nd gen)", "A10X"),
+    "iPad7,2":   ("iPad Pro 12.9-inch (2nd gen)", "A10X"),
+    "iPad7,3":   ("iPad Pro 10.5-inch", "A10X"),
+    "iPad7,4":   ("iPad Pro 10.5-inch", "A10X"),
+}
+
+
+def cmd_check(args):
+    p = get_profile()
+    d = p.get("device", {})
+    mode = p.get("mode", "none")
+
+    pt = getattr(args, "product_type", None) or d.get("product_type")
+    chip = getattr(args, "chip", None)
+    common_name = d.get("common_name")
+
+    if pt in DEVICE_MAP:
+        c_name, c_chip = DEVICE_MAP[pt]
+        common_name = common_name or c_name
+        chip = chip or c_chip
+    elif not chip:
+        chip = d.get("chip")
+
+    if mode in ("none", "disconnected") and not getattr(args, "product_type", None) and not getattr(args, "chip", None):
+        print("[-] No Apple device detected over USB.")
+        print("    * Verify the iPad is securely plugged into this machine.")
+        print("    * Ensure your cable is a data-sync cable (charge-only cables will not communicate).")
+        print("    * If connected through a USB hub, try plugging directly into the computer's USB port.")
+        print("    * If in DFU mode, check: irecovery -q")
+        print("    * To check compatibility by model without USB connection, run:")
+        print("        hackit-turdus check --product-type iPad6,4")
+        print("        hackit-turdus check --chip A9X")
+        sys.exit(1)
+
+    print(f"[*] Device: {pt or 'Unknown'} = {common_name or 'Unknown'}   Chip: {chip or '?'}")
+    if chip not in SUPPORTED_CHIPS:
+        print(f"[-] turdus_merula supports {sorted(SUPPORTED_CHIPS)} only. "
+              f"{chip or 'Unknown chip'} is out of range for this tool.")
+        if chip in ("A11",):
+            print("    A11 is checkm8-vulnerable too, but not in turdus_merula's SEP-exploit "
+                  "range -- it doesn't need this workaround, its iOS is probably not past 16.1 "
+                  "the same way, or Option 5/hackit bypass may already work for it directly.")
+        sys.exit(1)
+    print(f"[+] {chip} is supported. Next: hackit-turdus fetch  (if not already done)")
+
+
+def cmd_fetch(args):
+    if TURDUS_MERULA.exists() and TURDUSRA1N.exists():
+        print(f"[+] Already present at {TURDUS_DIR}")
+        return
+    TURDUS_DIR.mkdir(parents=True, exist_ok=True)
+    archive = TURDUS_DIR / "turdus_m3rula_v1.3_1fc7203b_linux-amd64.tar.gz"
+    print(f"[*] Downloading turdus_merula v1.3r3 from sep.lol...")
+    rc = sh("curl", "-fL", "-o", str(archive), TURDUS_URL)
+    if rc != 0:
+        print("[-] Download failed."); sys.exit(1)
+    print("[*] Verifying SHA-384...")
+    rc, out, _ = sh_out("sha384sum", str(archive))
+    actual = out.split()[0] if out else ""
+    if actual != TURDUS_SHA384:
+        print(f"[-] Hash mismatch! expected {TURDUS_SHA384}, got {actual}")
+        print("    NOT extracting a file that failed verification.")
+        sys.exit(1)
+    print("[+] Hash verified.")
+    sh("tar", "xzf", str(archive), "-C", str(TURDUS_DIR))
+    sh("chmod", "+x", str(TURDUS_MERULA), str(TURDUSRA1N))
+    print(f"[+] Installed to {TURDUS_DIR}")
+
+
+def _query_ipsw_me(device_id):
+    with urlopen(f"https://api.ipsw.me/v4/device/{device_id}?type=ipsw", timeout=15) as r:
+        return json.loads(r.read())
+
+
+def cmd_target_version(args):
+    p = get_profile()
+    d = p.get("device", {})
+    device_id = d.get("product_type")
+    if not device_id:
+        print("[-] Could not determine device product type."); sys.exit(1)
+    data = _query_ipsw_me(device_id)
+    released = {f["version"]: f for f in data["firmwares"]}
+
+    for candidate, script_dir in BYPASS_TARGETS:
+        if candidate == "13.x":
+            v13 = sorted((v for v in released if v.startswith("13.")),
+                         key=lambda v: [int(x) for x in v.split(".")])
+            if not v13:
+                continue
+            chosen = v13[-1]
+        else:
+            if candidate not in released:
+                continue
+            chosen = candidate
+        fw = released[chosen]
+        print(f"[+] Target: iOS {chosen} (build {fw['buildid']}, "
+              f"{fw['filesize']/1e9:.2f} GB) -- bypass_scripts/{script_dir}/")
+        print(f"[+] Next: hackit-turdus download {chosen}")
+        return
+    print(f"[-] No bundled bypass script matches any iOS version released for {device_id}.")
+    print("    bypass_scripts/ only has mobileactivationd_12_4_7 and mobileactivationd_13_x.")
+    sys.exit(1)
+
+
+def _resolve_target_version(device_id=None):
+    if not device_id:
+        p = get_profile()
+        device_id = p.get("device", {}).get("product_type")
+    if device_id:
+        try:
+            data = _query_ipsw_me(device_id)
+            released = {f["version"]: f for f in data["firmwares"]}
+            for candidate, script_dir in BYPASS_TARGETS:
+                if candidate == "13.x":
+                    v13 = sorted((v for v in released if v.startswith("13.")),
+                                 key=lambda v: [int(x) for x in v.split(".")])
+                    if v13:
+                        return v13[-1]
+                elif candidate in released:
+                    return candidate
+        except Exception:
+            pass
+    for f in IPSW_CACHE.glob("*.ipsw"):
+        m = re.search(r"_(\d+\.\d+(?:\.\d+)?)_[0-9A-Za-z]+_Restore\.ipsw", f.name)
+        if m:
+            return m.group(1)
+    return "13.7"
+
+
+def cmd_download(args):
+    version = args.version or _resolve_target_version()
+    p = get_profile()
+    device_id = p.get("device", {}).get("product_type")
+    data = _query_ipsw_me(device_id)
+    fw = next((f for f in data["firmwares"] if f["version"] == version), None)
+    if not fw:
+        print(f"[-] iOS {version} was never released for {device_id}."); sys.exit(1)
+
+    IPSW_CACHE.mkdir(exist_ok=True)
+    filename = fw["url"].rsplit("/", 1)[-1]
+    out_path = IPSW_CACHE / filename
+    size_gb = fw["filesize"] / 1e9
+    if out_path.exists() and out_path.stat().st_size == fw["filesize"]:
+        print(f"[+] Already downloaded: {out_path}")
+        return
+    print(f"[*] Downloading {filename} ({size_gb:.2f} GB) to {IPSW_CACHE}/")
+    print(f"    signed: {fw['signed']} (doesn't matter -- turdus_merula's tethered mode "
+          f"doesn't need current Apple signing)")
+    rc = sh("curl", "-f", "-C", "-", "--retry", "30", "--retry-delay", "3",
+            "--retry-all-errors", "-o", str(out_path), fw["url"])
+    if rc != 0:
+        print("[-] Download failed/incomplete."); sys.exit(1)
+    print(f"[+] Saved to {out_path}")
+
+
+def cmd_pwn_dfu(args):
+    if not TURDUSRA1N.exists():
+        print("[-] turdusra1n missing. Run: hackit-turdus fetch"); sys.exit(1)
+    print("[*] If the device is already sitting in a fresh DFU mode, this proceeds")
+    print("    automatically. If it finds leftover state from a previous attempt, it")
+    print("    switches to an INTERACTIVE countdown helper -- if that happens, Ctrl+C")
+    print("    and re-run this command yourself directly so you can follow the timing.")
+    sh(str(TURDUSRA1N), "-D")
+
+
+def _ipsw_path_for(version, device_id):
+    # First check if any matching IPSW is already cached locally
+    for f in IPSW_CACHE.glob("*.ipsw"):
+        if f"_{version}_" in f.name:
+            return f
+    for f in IPSW_CACHE.glob("*.ipsw"):
+        if version in f.name:
+            return f
+    try:
+        data = _query_ipsw_me(device_id)
+        fw = next((f for f in data["firmwares"] if f["version"] == version), None)
+        if fw:
+            filename = fw["url"].rsplit("/", 1)[-1]
+            p = IPSW_CACHE / filename
+            if p.exists():
+                return p
+    except Exception:
+        pass
+    # Fallback: return any single cached IPSW in cache
+    cached = list(IPSW_CACHE.glob("*.ipsw"))
+    return cached[0] if cached else None
+
+
+def cmd_get_shcblock(args):
+    if not TURDUS_MERULA.exists():
+        print("[-] turdus_merula missing. Run: hackit-turdus fetch"); sys.exit(1)
+    p = get_profile()
+    device_id = p.get("device", {}).get("product_type")
+    version = args.version or _resolve_target_version(device_id)
+    ipsw = _ipsw_path_for(version, device_id)
+    if not ipsw:
+        print(f"[-] IPSW for {version} not found in {IPSW_CACHE}/. "
+              f"Run: hackit-turdus download {version}")
+        sys.exit(1)
+    print(f"[*] Target iOS: {version} (IPSW: {ipsw.name})")
+    print("[*] Device must be in PWNED DFU mode already (hackit-turdus pwn-dfu).")
+    sh(str(TURDUS_MERULA), "--get-shcblock", "-C", str(IPSW_CACHE), str(ipsw))
+    print("[*] If it hung with no device re-enumeration for >30s, Ctrl+C, run")
+    print("    'hackit-turdus pwn-dfu' again, and retry this step. This is a known")
+    print("    timing-sensitive race -- retrying is normal, not a sign of a bug.")
+    new_files = sorted(f.name for f in IPSW_CACHE.glob("*") if "shc" in f.name.lower())
+    if new_files:
+        print(f"[+] shcblock-like file(s) now in {IPSW_CACHE}/: {', '.join(new_files)}")
+        print("    (exact filename not independently confirmed by this tool -- if")
+        print("    get-pteblock's auto-detection picks the wrong one, pass it directly:")
+        print(f"    {TURDUS_MERULA} --load-shcblock <path> --get-pteblock ...)")
+    else:
+        print(f"[!] No shcblock-like file found in {IPSW_CACHE}/ -- the step likely")
+        print("    didn't complete. Check the output above for errors.")
+
+
+def cmd_get_pteblock(args):
+    if not TURDUS_MERULA.exists():
+        print("[-] turdus_merula missing. Run: hackit-turdus fetch"); sys.exit(1)
+    candidates = [f for f in IPSW_CACHE.glob("*") if "shc" in f.name.lower()]
+    if not candidates:
+        print(f"[-] No shcblock-like file found in {IPSW_CACHE}/. Run get-shcblock first.")
+        sys.exit(1)
+    shcblock = candidates[0]
+    if len(candidates) > 1:
+        print(f"[!] Multiple shcblock-like files found, using {shcblock.name}: "
+              f"{[f.name for f in candidates]}")
+    p = get_profile()
+    device_id = p.get("device", {}).get("product_type")
+    version = args.version or _resolve_target_version(device_id)
+    ipsw = _ipsw_path_for(version, device_id)
+    if not ipsw:
+        print(f"[-] IPSW for {version} not found. Run: hackit-turdus download {version}")
+        sys.exit(1)
+    print(f"[*] Target iOS: {version} (IPSW: {ipsw.name})")
+    print(f"[*] Using shcblock: {shcblock}")
+    print("[*] Device must be in PWNED DFU mode again (hackit-turdus pwn-dfu).")
+    sh(str(TURDUS_MERULA), "--load-shcblock", str(shcblock), "--get-pteblock",
+       "-C", str(IPSW_CACHE), str(ipsw))
+    new_files = sorted(f.name for f in IPSW_CACHE.glob("*") if "pte" in f.name.lower())
+    if new_files:
+        print(f"[+] pteblock-like file(s) now in {IPSW_CACHE}/: {', '.join(new_files)}")
+    else:
+        print(f"[!] No pteblock-like file found in {IPSW_CACHE}/ -- the step likely "
+              "didn't complete. Check the output above for errors.")
+
+
+def cmd_restore(args):
+    if not TURDUS_MERULA.exists():
+        print("[-] turdus_merula missing. Run: hackit-turdus fetch"); sys.exit(1)
+    candidates = [f for f in IPSW_CACHE.glob("*") if "pte" in f.name.lower()]
+    if not candidates:
+        print(f"[-] No pteblock-like file found in {IPSW_CACHE}/. Run get-pteblock first.")
+        sys.exit(1)
+    pteblock = candidates[0]
+    if len(candidates) > 1:
+        print(f"[!] Multiple pteblock-like files found, using {pteblock.name}: "
+              f"{[f.name for f in candidates]}")
+    p = get_profile()
+    device_id = p.get("device", {}).get("product_type")
+    version = args.version or _resolve_target_version(device_id)
+    ipsw = _ipsw_path_for(version, device_id)
+    if not ipsw:
+        print(f"[-] IPSW for {version} not found. Run: hackit-turdus download {version}")
+        sys.exit(1)
+    print(f"[*] Target iOS: {version} (IPSW: {ipsw.name})")
+    print("[*] Device must be in PWNED DFU mode again (hackit-turdus pwn-dfu).")
+    print("[*] This is the actual restore -- erases the device and installs "
+          f"iOS {version}, TETHERED (needs this computer on every boot until "
+          "real SHSH blobs exist for this version).")
+    print("[*] If it reports 'Unable to place device into recovery mode', check")
+    print("    lsusb -- it may have gotten there anyway despite the error; if so,")
+    print("    it's now sitting in Recovery mode and you'll need to go back through")
+    print("    pwn-dfu once more (it needs to start from pwned DFU, not Recovery).")
+    sh(str(TURDUS_MERULA), "-o", "-y", "--load-pteblock", str(pteblock),
+       "-C", str(IPSW_CACHE), str(ipsw))
+
+
+def cmd_next_steps(args):
+    print("[*] Once the device finishes the tethered boot into Setup Assistant:")
+    print("    1. Follow bypass_scripts/mobileactivationd_12_4_7/run.sh or")
+    print("       mobileactivationd_13_x/run.sh (whichever matches your target)")
+    print("       from hacktivation.sh Option 4, OR run it directly:")
+    print("         bash bypass_scripts/mobileactivationd_13_x/run.sh")
+    print("    2. That script waits for SSH on a jailbroken device -- you'll need")
+    print("       checkra1n (hacktivation.sh Option 3) run against this iOS build")
+    print("       first if the tethered boot didn't already leave it jailbroken.")
+    print("    3. Remember: this is a TETHERED iOS install. Rebooting the device")
+    print("       without this computer (and turdus_merula -o) will leave it stuck")
+    print("       until real SHSH blobs exist for the target version, or you")
+    print("       re-run the tethered boot again.")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-turdus")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    chk_p = sub.add_parser("check")
+    chk_p.add_argument("--product-type", help="Override or test product type (e.g. iPad6,4)")
+    chk_p.add_argument("--chip", help="Override or test chip (e.g. A9, A9X, A10, A10X)")
+    chk_p.set_defaults(fn=cmd_check)
+    sub.add_parser("fetch").set_defaults(fn=cmd_fetch)
+    sub.add_parser("target-version").set_defaults(fn=cmd_target_version)
+    p = sub.add_parser("download"); p.add_argument("version", nargs="?", default=None, help="Target iOS version (default: auto)"); p.set_defaults(fn=cmd_download)
+    sub.add_parser("pwn-dfu").set_defaults(fn=cmd_pwn_dfu)
+    p = sub.add_parser("get-shcblock"); p.add_argument("version", nargs="?", default=None, help="Target iOS version (default: auto)"); p.set_defaults(fn=cmd_get_shcblock)
+    p = sub.add_parser("get-pteblock"); p.add_argument("version", nargs="?", default=None, help="Target iOS version (default: auto)"); p.set_defaults(fn=cmd_get_pteblock)
+    p = sub.add_parser("restore"); p.add_argument("version", nargs="?", default=None, help="Target iOS version (default: auto)"); p.set_defaults(fn=cmd_restore)
+    sub.add_parser("next-steps").set_defaults(fn=cmd_next_steps)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

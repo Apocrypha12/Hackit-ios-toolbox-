@@ -1,0 +1,219 @@
+#!/bin/bash
+#
+# Hackit Backup Manager
+# Complete backup and restore system for device configurations
+#
+# Usage: hackit-backup create|restore|list|delete [name]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BACKUP_DIR="${HOME}/.hackit/backups"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# ============================================================================
+# Backup Functions
+# ============================================================================
+
+backup_create() {
+    local backup_name="${1:-device-backup-$(date +%s)}"
+    local backup_path="$BACKUP_DIR/$backup_name"
+
+    log_init "Device Backup Creation" "iPhone/iPad (SSH)"
+
+    if [ -d "$backup_path" ]; then
+        log_err "Backup already exists: $backup_name"
+        return 1
+    fi
+
+    log_ok "Creating backup: $backup_name"
+    mkdir -p "$backup_path"
+
+    # Backup via SSH
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        log_info "Backing up iCloud configuration..."
+        ssh root@localhost -p 22 << 'EOF' 2>/dev/null | tar -xzf - -C "$backup_path" 2>/dev/null || true
+tar -czf - \
+  /var/mobile/Library/IdentityServices \
+  /var/mobile/Library/Accounts \
+  /var/mobile/Library/Lockdown/lockdownd.plist \
+  /var/mobile/Library/Preferences/com.apple.mobileme.plist \
+  2>/dev/null || true
+EOF
+
+        log_info "Backing up Screen Time..."
+        ssh root@localhost -p 22 << 'EOF' 2>/dev/null | tar -xzf - -C "$backup_path" 2>/dev/null || true
+tar -czf - \
+  /var/mobile/Library/Screen\ Time \
+  /var/mobile/Library/com.apple.sharedfilelist/com.apple.ScreenTime.plist \
+  2>/dev/null || true
+EOF
+
+        log_info "Backing up MDM profiles..."
+        ssh root@localhost -p 22 << 'EOF' 2>/dev/null | tar -xzf - -C "$backup_path" 2>/dev/null || true
+tar -czf - \
+  /var/mobile/Library/ConfigurationProfiles \
+  2>/dev/null || true
+EOF
+
+        log_ok "Backup created: $backup_path"
+        log_info "Size: $(du -sh "$backup_path" | awk '{print $1}')"
+
+        log_summary "success" "Backup created successfully"
+        return 0
+    else
+        log_err "SSH not available"
+        rm -rf "$backup_path"
+        return 1
+    fi
+}
+
+backup_restore() {
+    local backup_name="$1"
+    local backup_path="$BACKUP_DIR/$backup_name"
+
+    if [ ! -d "$backup_path" ]; then
+        log_err "Backup not found: $backup_name"
+        list_backups
+        return 1
+    fi
+
+    log_init "Device Backup Restore" "iPhone/iPad (SSH)"
+
+    log_warn "WARNING: This will restore the backed-up configuration"
+    echo -n "Continue with restore? (y/n): "
+    read -r confirm
+
+    if [ "$confirm" != "y" ]; then
+        log_info "Restore cancelled"
+        return 0
+    fi
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        log_info "Restoring backup..."
+
+        # Copy files back via SSH
+        tar -czf - -C "$backup_path" . 2>/dev/null | \
+        ssh root@localhost -p 22 "tar -xzf - -C / 2>/dev/null || true"
+
+        log_ok "Backup restored successfully"
+        log_summary "success" "Restore completed"
+        return 0
+    else
+        log_err "SSH not available"
+        return 1
+    fi
+}
+
+list_backups() {
+    echo ""
+    echo -e "${CYAN}Available Backups:${NC}"
+    echo "─────────────────────────────────────"
+
+    if [ ! -d "$BACKUP_DIR" ]; then
+        echo "  No backups found"
+        return 0
+    fi
+
+    local count=0
+    for backup in $(ls -dt "$BACKUP_DIR"/*/ 2>/dev/null | xargs -n1 basename); do
+        local size=$(du -sh "$BACKUP_DIR/$backup" 2>/dev/null | awk '{print $1}')
+        local date=$(stat -c %y "$BACKUP_DIR/$backup" 2>/dev/null | awk '{print $1, $2}' | cut -d. -f1)
+        echo "  $(printf '%-30s' "$backup") $size $date"
+        count=$((count + 1))
+    done
+
+    if [ $count -eq 0 ]; then
+        echo "  No backups found"
+    fi
+}
+
+delete_backup() {
+    local backup_name="$1"
+    local backup_path="$BACKUP_DIR/$backup_name"
+
+    if [ ! -d "$backup_path" ]; then
+        log_err "Backup not found: $backup_name"
+        return 1
+    fi
+
+    echo -n "Delete backup '$backup_name'? (y/n): "
+    read -r confirm
+
+    if [ "$confirm" != "y" ]; then
+        log_info "Delete cancelled"
+        return 0
+    fi
+
+    rm -rf "$backup_path"
+    log_ok "Backup deleted: $backup_name"
+}
+
+show_help() {
+    cat << 'EOF'
+Hackit Backup Manager - Device configuration backup and restore
+
+Usage:
+  hackit-backup create [name]     Create a new backup
+  hackit-backup restore [name]    Restore from backup
+  hackit-backup list              List all backups
+  hackit-backup delete [name]     Delete a backup
+
+Examples:
+  hackit-backup create            Create timestamped backup
+  hackit-backup create my-device  Create named backup
+  hackit-backup restore my-device Restore from named backup
+  hackit-backup list              Show all backups
+
+Features:
+  ✓ Backs up iCloud, Screen Time, MDM configurations
+  ✓ Automatic timestamp naming
+  ✓ One-command restore
+  ✓ Safe delete with confirmation
+  ✓ Integrates with Phase 1 logging system
+EOF
+}
+
+# Main
+mkdir -p "$BACKUP_DIR"
+
+case "${1:-list}" in
+    create)
+        backup_create "${2:-}"
+        ;;
+    restore)
+        if [ -z "${2:-}" ]; then
+            log_err "Backup name required"
+            list_backups
+            exit 1
+        fi
+        backup_restore "$2"
+        ;;
+    list)
+        list_backups
+        ;;
+    delete)
+        if [ -z "${2:-}" ]; then
+            log_err "Backup name required"
+            exit 1
+        fi
+        delete_backup "$2"
+        ;;
+    -h|--help|help)
+        show_help
+        ;;
+    *)
+        log_err "Unknown command: $1"
+        show_help
+        exit 1
+        ;;
+esac

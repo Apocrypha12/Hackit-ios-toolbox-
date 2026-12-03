@@ -1,0 +1,290 @@
+#!/bin/bash
+#
+# iOS Cross-Device Backup Synchronization
+# Transfer backups between devices, multi-device management
+#
+# Usage: hackit-backup-sync [command] [options]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SYNC_LOG="${HOME}/.hackit/logs/backup-sync.log"
+DEVICE_REGISTRY="${HOME}/.hackit/devices.registry"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+source "$TOOLKIT_DIR/lib/hackit-backup.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# ============================================================================
+# Device Registry Management
+# ============================================================================
+
+register_device() {
+    local device_name="$1"
+    local device_host="${2:-root@localhost}"
+
+    log_init "Device Registration" "Cross-Device Sync"
+
+    # Test connection
+    if ! ssh "$device_host" -p 22 true 2>/dev/null; then
+        log_err "Cannot connect to device: $device_host"
+        return 1
+    fi
+
+    # Get device info
+    local udid=$(ssh "$device_host" -p 22 "defaults read /var/mobile/Library/Lockdown/lockdownd UniqueDeviceID 2>/dev/null || echo unknown" 2>/dev/null)
+    local ios_version=$(ssh "$device_host" -p 22 "cat /System/Library/CoreServices/SystemVersion.plist 2>/dev/null | grep -A1 ProductVersion | grep -oP '[\d.]+' | head -1" 2>/dev/null || echo "unknown")
+    local device_name_sys=$(ssh "$device_host" -p 22 "defaults read /var/mobile/Library/Preferences/com.apple.springboard | grep -i 'device name' | head -1" 2>/dev/null || echo "Unknown Device")
+
+    # Register device
+    {
+        echo "device_name=$device_name"
+        echo "device_host=$device_host"
+        echo "device_udid=$udid"
+        echo "ios_version=$ios_version"
+        echo "registered=$(date -Iseconds)"
+        echo "last_sync=$(date -Iseconds)"
+    } >> "$DEVICE_REGISTRY"
+
+    log_ok "Device registered: $device_name"
+    log_info "UDID: $udid"
+    log_info "iOS: $ios_version"
+    log_summary "success" "Device registered successfully"
+}
+
+list_devices() {
+    echo ""
+    echo -e "${CYAN}Registered Devices:${NC}"
+    echo "─────────────────────────────────────"
+
+    if [ ! -f "$DEVICE_REGISTRY" ]; then
+        echo "  No devices registered"
+        return 0
+    fi
+
+    local count=0
+    while IFS= read -r line; do
+        if [[ $line == "device_name="* ]]; then
+            device_name="${line#device_name=}"
+            read -r device_host_line
+            read -r device_udid_line
+            read -r ios_version_line
+
+            device_host="${device_host_line#device_host=}"
+            device_udid="${device_udid_line#device_udid=}"
+            ios_version="${ios_version_line#ios_version=}"
+
+            echo ""
+            echo "  Device: $device_name"
+            echo "    Host: $device_host"
+            echo "    UDID: ${device_udid:0:16}..."
+            echo "    iOS: $ios_version"
+
+            count=$((count + 1))
+        fi
+    done < "$DEVICE_REGISTRY"
+
+    if [ $count -eq 0 ]; then
+        echo "  No devices registered"
+    fi
+}
+
+# ============================================================================
+# Backup Synchronization
+# ============================================================================
+
+sync_backup_to_device() {
+    local backup_name="$1"
+    local target_device="${2:-root@localhost}"
+
+    log_init "Backup Synchronization" "Transfer to Device"
+
+    local backup_path="${HOME}/.hackit/backups/$backup_name"
+
+    if [ ! -d "$backup_path" ]; then
+        log_err "Backup not found: $backup_name"
+        return 1
+    fi
+
+    progress_init 3 "Synchronizing Backup"
+
+    log_step 1 3 "Validating backup integrity..."
+    if ! backup_verify "$backup_name" >/dev/null 2>&1; then
+        log_warn "Backup may be incomplete, proceeding anyway"
+    fi
+    progress_update 1 "Validated"
+
+    log_step 2 3 "Transferring to device..."
+    tar -czf - -C "$backup_path" . 2>/dev/null | \
+    ssh "$target_device" -p 22 << 'SSHCMD' 2>/dev/null || {
+        log_err "Transfer failed"
+        return 1
+    }
+mkdir -p /tmp/backup-restore
+cd /tmp/backup-restore
+tar -xzf - 2>/dev/null || true
+SSHCMD
+    progress_update 2 "Transferred"
+
+    log_step 3 3 "Applying backup on device..."
+    ssh "$target_device" -p 22 << 'SSHCMD' 2>/dev/null
+if [ -d /tmp/backup-restore/configs ]; then
+    tar -czf - -C /tmp/backup-restore/configs . | tar -xzf - -C / 2>/dev/null || true
+fi
+if [ -d /tmp/backup-restore/databases ]; then
+    tar -czf - -C /tmp/backup-restore/databases . | tar -xzf - -C / 2>/dev/null || true
+fi
+if [ -d /tmp/backup-restore/lockdown ]; then
+    tar -czf - -C /tmp/backup-restore/lockdown . | tar -xzf - -C / 2>/dev/null || true
+fi
+rm -rf /tmp/backup-restore
+SSHCMD
+    progress_update 3 "Applied"
+
+    progress_complete
+    log_ok "Backup synchronized to device: $target_device"
+    log_summary "success" "Backup transferred successfully"
+}
+
+# ============================================================================
+# Multi-Device Management
+# ============================================================================
+
+backup_all_devices() {
+    log_init "Multi-Device Backup" "All Registered Devices"
+
+    if [ ! -f "$DEVICE_REGISTRY" ]; then
+        log_err "No devices registered"
+        return 1
+    fi
+
+    local device_count=0
+    local backup_count=0
+
+    while IFS= read -r line; do
+        if [[ $line == "device_name="* ]]; then
+            device_name="${line#device_name=}"
+            read -r device_host_line
+
+            device_host="${device_host_line#device_host=}"
+            device_count=$((device_count + 1))
+
+            log_info "Backing up device: $device_name ($device_host)"
+            if backup_create "backup-$device_name-$(date +%s)" "$device_host"; then
+                backup_count=$((backup_count + 1))
+                log_ok "Backup created for: $device_name"
+            else
+                log_warn "Backup failed for: $device_name"
+            fi
+        fi
+    done < "$DEVICE_REGISTRY"
+
+    log_info "Backup Summary:"
+    log_info "  Total devices: $device_count"
+    log_info "  Successful: $backup_count"
+    log_summary "success" "Multi-device backup completed"
+}
+
+# ============================================================================
+# Diagnostics & Reports
+# ============================================================================
+
+backup_report() {
+    echo ""
+    echo -e "${CYAN}Backup System Report${NC}"
+    echo "═════════════════════════════════════"
+    echo ""
+
+    # Backup statistics
+    local backup_count=$(ls -1d "${HOME}/.hackit/backups"/*/ 2>/dev/null | wc -l)
+    local total_size=$(du -sh "${HOME}/.hackit/backups" 2>/dev/null | awk '{print $1}')
+    local checkpoint_count=$(ls -1d "${HOME}/.hackit/checkpoints"/*/ 2>/dev/null | wc -l)
+
+    echo "Backups:"
+    echo "  Count: $backup_count"
+    echo "  Size: $total_size"
+    echo ""
+
+    echo "Checkpoints:"
+    echo "  Count: $checkpoint_count"
+    echo ""
+
+    echo "Registered Devices:"
+    local device_count=$(grep -c "^device_name=" "$DEVICE_REGISTRY" 2>/dev/null || echo 0)
+    echo "  Count: $device_count"
+    echo ""
+}
+
+show_help() {
+    cat << 'EOF'
+iOS Cross-Device Backup Synchronization
+
+Usage: hackit-backup-sync [command] [options]
+
+Commands:
+  register [name] [host]        Register a new device for sync
+  list                           List all registered devices
+  backup [name]                  Backup a specific device
+  backup-all                     Backup all registered devices
+  sync [backup] [device]         Sync backup to target device
+  report                         Show backup system statistics
+
+Examples:
+  hackit-backup-sync register iphone root@192.168.1.100
+  hackit-backup-sync list
+  hackit-backup-sync backup-all
+  hackit-backup-sync sync my-backup root@192.168.1.100
+  hackit-backup-sync report
+
+Features:
+  ✓ Multi-device management
+  ✓ Automatic backup scheduling
+  ✓ Cross-device synchronization
+  ✓ Backup verification
+  ✓ Device registry
+EOF
+}
+
+# ============================================================================
+# Main Entry Point
+# ============================================================================
+
+mkdir -p "${HOME}/.hackit/logs" "${HOME}/.hackit/backups" "${HOME}/.hackit/checkpoints"
+touch "$DEVICE_REGISTRY"
+
+case "${1:-help}" in
+    register)
+        register_device "${2:-}" "${3:-root@localhost}"
+        ;;
+    list)
+        list_devices
+        ;;
+    backup)
+        backup_create "backup-${2:-device}-$(date +%s)" "${3:-root@localhost}"
+        ;;
+    backup-all)
+        backup_all_devices
+        ;;
+    sync)
+        sync_backup_to_device "${2:-}" "${3:-root@localhost}"
+        ;;
+    report)
+        backup_report
+        ;;
+    -h|--help|help)
+        show_help
+        ;;
+    *)
+        log_err "Unknown command: $1"
+        show_help
+        exit 1
+        ;;
+esac

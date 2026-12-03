@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+TR4MPASS=${TR4MPASS_BIN:-/usr/local/bin/tr4mpass}
+UDID=${1:?usage: hackit-bypass-hello <udid> [--json] [--dry-run] [--yes]}
+shift
+
+JSON=0
+for a in "$@"; do [ "$a" = "--json" ] && JSON=1; done
+
+run() {
+    if [ "$JSON" = 1 ]; then
+        "$TR4MPASS" "$@" --json
+    else
+        "$TR4MPASS" "$@"
+    fi
+}
+
+run preflight --udid "$UDID" || { [ "$JSON" = 1 ] || echo "preflight refused" >&2; exit 2; }
+
+run bypass --udid "$UDID" "$@"
+
+if ! run verify-activation --udid "$UDID"; then
+    echo "activation verify failed; rolling back" >&2
+    run rollback --udid "$UDID"
+    exit 3
+fi

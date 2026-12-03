@@ -1,0 +1,299 @@
+#!/bin/bash
+#
+# iOS Apple ID Removal Tool
+# Remove Apple ID account from device
+# Methods: SSH, lockdown, account database, ramdisk
+#
+# Usage: hackit-appleid-remove [method]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+source "$TOOLKIT_DIR/lib/hackit-recovery.sh"
+
+# Source Phase 3 backup library
+source "$TOOLKIT_DIR/lib/hackit-backup.sh"
+
+# Trap errors for automatic recovery
+trap 'trap_error ${LINENO} $?' ERR
+
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log_info() { echo -e "${CYAN}[*]${NC} $*"; }
+log_ok()   { echo -e "${GREEN}[+]${NC} $*"; }
+log_err()  { echo -e "${RED}[-]${NC} $*"; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $*"; }
+
+show_help() {
+    cat << 'EOF'
+iOS Apple ID Removal - Remove Apple ID account from device
+
+Usage: hackit-appleid-remove [method]
+
+Methods:
+  ssh-remove          - Remove via SSH (jailbroken device)
+  database-remove     - Remove from identity database
+  lockdown-remove     - Remove lockdown Apple ID entries
+  full-clean          - Complete Apple ID cleanup
+  ramdisk-remove      - Remove via ramdisk
+
+⚠️  WARNING: Requires jailbroken device or ramdisk access
+
+This removes the Apple ID account but does NOT erase the device.
+
+Examples:
+  hackit-appleid-remove ssh-remove
+  hackit-appleid-remove full-clean
+  hackit-appleid-remove ramdisk-remove
+EOF
+}
+
+# Method 1: SSH Apple ID Removal
+ssh_appleid_remove() {
+    log_info "Apple ID Removal via SSH"
+    log_warn "Device must be jailbroken with SSH access"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed. Device not jailbroken or SSH unavailable."
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing Apple ID account..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing Apple ID account..."
+
+# Remove identity service files
+find /var/mobile/Library -name "*identityservice*" -delete 2>/dev/null
+find /var/mobile/Library -name "*appleid*" -delete 2>/dev/null
+find /var/mobile/Library -name "*identity*" -delete 2>/dev/null
+
+# Remove from preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.identityservices 2>/dev/null || true
+defaults delete /var/mobile/Library/Preferences/com.apple.identityservices.plist 2>/dev/null || true
+
+# Remove Apple ID associations
+defaults delete /var/mobile/Library/Preferences/com.apple.appleaccount 2>/dev/null || true
+
+# Remove device association
+defaults write /var/mobile/Library/Preferences/com.apple.springboard AppleIDRequired -bool false 2>/dev/null || true
+
+# Remove FamilyCircle associations
+defaults delete /var/mobile/Library/Preferences/com.apple.familycircle 2>/dev/null || true
+
+# Remove from system accounts
+rm -rf /var/mobile/Library/Accounts/* 2>/dev/null || true
+
+echo "[+] Apple ID account removed"
+killall SpringBoard
+SSHCMD
+
+    log_ok "Apple ID account removed via SSH"
+}
+
+# Method 2: Database Removal
+database_remove() {
+    log_info "Apple ID Removal via Database"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing Apple ID database..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing Apple ID databases..."
+
+# Remove identity service database
+rm -f /var/mobile/Library/IdentityServices/Accounts.sqlite* 2>/dev/null || true
+rm -rf /var/mobile/Library/IdentityServices 2>/dev/null || true
+
+# Remove identity preferences
+rm -f /var/mobile/Library/Preferences/com.apple.identityservices* 2>/dev/null || true
+
+# Remove Apple ID cache
+rm -rf /var/mobile/Library/Caches/com.apple.identityservices 2>/dev/null || true
+
+# Remove Apple ID LaunchAgent
+rm -f /var/mobile/Library/LaunchAgents/com.apple.identityservices* 2>/dev/null || true
+
+echo "[+] Apple ID databases removed"
+SSHCMD
+
+    log_ok "Apple ID database removed"
+}
+
+# Method 3: Lockdown Apple ID Removal
+lockdown_remove() {
+    log_info "Apple ID Removal via Lockdown"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Removing lockdown Apple ID entries..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Removing lockdown Apple ID entries..."
+
+# Remove from lockdown plist
+if [ -f /var/mobile/Library/Lockdown/lockdownd.plist ]; then
+    defaults delete /var/mobile/Library/Lockdown/lockdownd AppleID 2>/dev/null || true
+    defaults delete /var/mobile/Library/Lockdown/lockdownd AppleIDIdentifier 2>/dev/null || true
+fi
+
+# Remove Apple ID keys from lockdown
+rm -f /var/mobile/Library/Lockdown/AppleID* 2>/dev/null || true
+
+# Remove activation lock
+defaults write /var/mobile/Library/Preferences/com.apple.springboard activated -bool false 2>/dev/null || true
+
+echo "[+] Lockdown Apple ID entries removed"
+SSHCMD
+
+    log_ok "Lockdown Apple ID entries removed"
+}
+
+# Method 4: Full Apple ID Cleanup
+full_clean() {
+    log_info "Full Apple ID Cleanup"
+    log_warn "This removes all Apple ID-related data"
+
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "SSH connection failed"
+        return 1
+    fi
+
+    log_ok "SSH connected"
+    log_info "Running comprehensive Apple ID cleanup..."
+
+    ssh root@localhost -p 22 << 'SSHCMD'
+echo "[*] Running comprehensive Apple ID cleanup..."
+
+# Step 1: Remove identity service directory
+rm -rf /var/mobile/Library/IdentityServices 2>/dev/null || true
+
+# Step 2: Remove all Apple ID files
+find /var/mobile/Library -iname "*appleid*" -delete 2>/dev/null
+find /var/mobile/Library -iname "*identityservice*" -delete 2>/dev/null
+find /var/mobile/Library -iname "*identity*" -delete 2>/dev/null
+
+# Step 3: Remove preferences
+defaults delete /var/mobile/Library/Preferences/com.apple.identityservices 2>/dev/null || true
+defaults delete /var/mobile/Library/Preferences/com.apple.appleaccount 2>/dev/null || true
+
+# Step 4: Remove from lockdown
+rm -f /var/mobile/Library/Lockdown/AppleID* 2>/dev/null || true
+
+# Step 5: Remove account database
+rm -rf /var/mobile/Library/Accounts/* 2>/dev/null || true
+
+# Step 6: Remove caches
+rm -rf /var/mobile/Library/Caches/com.apple.identityservices 2>/dev/null || true
+
+# Step 7: Remove LaunchAgents
+rm -f /var/mobile/Library/LaunchAgents/com.apple.identityservices* 2>/dev/null || true
+
+# Step 8: Reset activation status
+defaults write /var/mobile/Library/Preferences/com.apple.springboard activated -bool false 2>/dev/null || true
+defaults write /var/mobile/Library/Preferences/com.apple.springboard AppleIDRequired -bool false 2>/dev/null || true
+
+echo "[+] Full Apple ID cleanup complete"
+SSHCMD
+
+    log_ok "Full Apple ID cleanup complete"
+    log_info "Device will need to reboot to take effect"
+}
+
+# Method 5: Ramdisk Apple ID Removal
+ramdisk_remove() {
+    log_info "Apple ID Removal via Ramdisk"
+    log_warn "Device must be in DFU mode"
+
+    log_info "Building SSHRD ramdisk..."
+    cd "$TOOLKIT_DIR/tools/SSHRD_Script" 2>/dev/null || {
+        log_err "SSHRD_Script not found. Run option 1 (Complete Installation) first."
+        return 1
+    }
+
+    ./sshrd.sh "" || {
+        log_err "SSHRD boot failed"
+        return 1
+    }
+
+    sleep 2
+    log_ok "Ramdisk booted"
+    log_info "Removing Apple ID from mounted filesystem..."
+
+    ssh -o ConnectTimeout=10 root@localhost << 'SSHCMD'
+echo "[*] Removing Apple ID from mounted filesystem..."
+
+MOUNT="/mnt"
+
+# Remove identity service directory
+rm -rf "$MOUNT/var/mobile/Library/IdentityServices" 2>/dev/null || true
+
+# Remove Apple ID files
+find "$MOUNT/var/mobile/Library" -iname "*appleid*" -delete 2>/dev/null
+find "$MOUNT/var/mobile/Library" -iname "*identityservice*" -delete 2>/dev/null
+
+# Remove accounts
+rm -rf "$MOUNT/var/mobile/Library/Accounts/*" 2>/dev/null || true
+
+echo "[+] Apple ID removed from mounted filesystem"
+SSHCMD
+
+    log_ok "Apple ID removal via ramdisk complete"
+}
+
+# Main entry point
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    show_help
+    exit 0
+fi
+
+METHOD="${1:-ssh-remove}"
+
+log_info "iOS Apple ID Removal"
+log_info "Method: $METHOD"
+echo ""
+
+case "$METHOD" in
+    ssh-remove)
+        ssh_appleid_remove
+        ;;
+    database-remove)
+        database_remove
+        ;;
+    lockdown-remove)
+        lockdown_remove
+        ;;
+    full-clean)
+        full_clean
+        ;;
+    ramdisk-remove)
+        ramdisk_remove
+        ;;
+    *)
+        log_err "Unknown method: $METHOD"
+        show_help
+        exit 1
+        ;;
+esac
+
+log_ok "Apple ID removal operation complete"

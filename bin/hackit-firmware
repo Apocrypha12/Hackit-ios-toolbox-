@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""
+hackit-firmware -- iOS/iPadOS firmware management and catalog.
+
+Manage IPSW firmware files, track device compatibility, and provide
+firmware selection guidance for restore/downgrade operations.
+
+Subcommands:
+  list       List available firmware files
+  info       Show details for a firmware version
+  device     Show firmware compatibility for a device
+  search     Search firmware by version or device
+  verify     Verify firmware checksum (SHA256)
+  restore    Show restore workflow for device + firmware combo
+"""
+import argparse
+import json
+import sys
+import hashlib
+from pathlib import Path
+from typing import Dict, Optional
+
+TOOLKIT_ROOT = Path(__file__).parent.parent
+DATA_DIR = TOOLKIT_ROOT / "data" / "firmware"
+FIRMWARE_DB = DATA_DIR / "ios_versions.json"
+FIRMWARE_DIR = Path.home() / "Downloads" / "ios-16.7.10"
+
+
+def sh_out(*a, timeout=30):
+    import subprocess
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def ensure_firmware_dir():
+    """Create firmware directory if it doesn't exist."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def compute_sha256(filepath: Path) -> str:
+    """Compute SHA256 hash of firmware file."""
+    sha256_hash = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        for byte_block in iter(lambda: f.read(4096), b""):
+            sha256_hash.update(byte_block)
+    return sha256_hash.hexdigest()
+
+
+def load_firmware_db() -> Dict:
+    """Load firmware database."""
+    if FIRMWARE_DB.exists():
+        return json.loads(FIRMWARE_DB.read_text())
+    return {}
+
+
+def save_firmware_db(db: Dict):
+    """Save firmware database."""
+    FIRMWARE_DB.write_text(json.dumps(db, indent=2))
+
+
+def cmd_list(args):
+    """List available firmware files."""
+    ensure_firmware_dir()
+
+    if not FIRMWARE_DB.exists():
+        print("[-] Firmware database not found")
+        return 1
+
+    db = load_firmware_db()
+
+    print("[*] Available iOS/iPadOS Firmware:")
+    print("")
+
+    for version, info in db.get("ios_versions", {}).items():
+        compat = info.get("device_compatibility", {})
+        print(f"iOS {version}")
+        print(f"  Release: {info.get('release_date', '?')}")
+        print(f"  Devices: {len(compat)} variant(s)")
+
+        for device_id, dev_info in compat.items():
+            marker = "✓" if Path(FIRMWARE_DIR / dev_info.get("ipsw_file", "")).exists() else " "
+            print(f"  {marker} {dev_info.get('marketing_name', '?')} ({dev_info.get('product_type', '?')})")
+
+        print()
+
+    return 0
+
+
+def cmd_info(args):
+    """Show firmware details."""
+    ensure_firmware_dir()
+
+    if not args.version:
+        print("[-] Usage: hackit-firmware info <version>")
+        return 1
+
+    db = load_firmware_db()
+    version_info = db.get("ios_versions", {}).get(args.version)
+
+    if not version_info:
+        print(f"[-] iOS {args.version} not found in database")
+        return 1
+
+    print(f"[*] iOS {args.version}")
+    print("")
+    print(f"Release date:       {version_info.get('release_date', '?')}")
+    print(f"Build number:       {version_info.get('build', '?')}")
+    print(f"Security level:     {version_info.get('security_level', '?')}")
+    print(f"Device variants:    {len(version_info.get('device_compatibility', {}))}")
+    print("")
+
+    features = version_info.get("features", {})
+    print("Features:")
+    print(f"  Checkm8 exploitable:    {features.get('checkm8_exploitable', '?')}")
+    print(f"  Jailbreak support:      {features.get('jailbreak_support', '?')}")
+    print(f"  Downgrade path:         {features.get('downgrade_path', '?')}")
+    print(f"  SHSH eligible:          {features.get('shsh_eligible', '?')}")
+    print(f"  Activation bypass:      {features.get('activation_bypass', '?')}")
+    print("")
+
+    print("Compatible devices:")
+    for device_id, dev_info in version_info.get("device_compatibility", {}).items():
+        print(f"  {device_id:12} {dev_info.get('marketing_name', '?'):20} ({dev_info.get('product_type', '?')})")
+
+    return 0
+
+
+def cmd_device(args):
+    """Show firmware compatibility for a device."""
+    ensure_firmware_dir()
+
+    if not args.device:
+        print("[-] Usage: hackit-firmware device <model_id or product_type>")
+        return 1
+
+    db = load_firmware_db()
+    found_versions = []
+
+    for version, info in db.get("ios_versions", {}).items():
+        for device_id, dev_info in info.get("device_compatibility", {}).items():
+            if args.device in [device_id, dev_info.get("product_type", "")]:
+                found_versions.append((version, device_id, dev_info))
+
+    if not found_versions:
+        print(f"[-] Device not found: {args.device}")
+        return 1
+
+    version, device_id, dev_info = found_versions[0]
+
+    print(f"[*] Firmware compatibility for {device_id}")
+    print(f"    {dev_info.get('marketing_name', '?')} ({dev_info.get('variant', '?')})")
+    print("")
+
+    print(f"iOS {version} ({dev_info.get('ipsw_file', '?')})")
+    print(f"  Size:        {dev_info.get('ipsw_size_mb', '?')} MB")
+    print(f"  Chip:        {dev_info.get('chip', '?')}")
+    print(f"  Status:      Available" if Path(FIRMWARE_DIR / dev_info.get("ipsw_file", "")).exists() else "  Status:      Not found")
+    print("")
+
+    exploit_status = db.get("firmware_features_by_version", {}).get(version, {}).get("exploit_status", {})
+    print("Exploit status:")
+    for exploit, status in exploit_status.items():
+        print(f"  {exploit:20} {status}")
+
+    return 0
+
+
+def cmd_search(args):
+    """Search firmware by version or device."""
+    ensure_firmware_dir()
+
+    if not args.query:
+        print("[-] Usage: hackit-firmware search <version or device>")
+        return 1
+
+    db = load_firmware_db()
+    query = args.query.lower()
+    results = []
+
+    for version, info in db.get("ios_versions", {}).items():
+        if query in version.lower():
+            results.append((version, len(info.get("device_compatibility", {}))))
+
+        for device_id, dev_info in info.get("device_compatibility", {}).items():
+            if (query in device_id.lower() or
+                query in dev_info.get("marketing_name", "").lower() or
+                query in dev_info.get("product_type", "").lower()):
+                results.append((version, device_id))
+
+    if not results:
+        print(f"[-] No firmware found matching: {args.query}")
+        return 0
+
+    print(f"[*] Found {len(results)} match(es):")
+    print("")
+
+    for result in results:
+        if isinstance(result[1], int):
+            version, count = result
+            print(f"iOS {version:10} ({count} device variant(s))")
+        else:
+            version, device = result
+            print(f"iOS {version:10} compatible with {device}")
+
+    return 0
+
+
+def cmd_verify(args):
+    """Verify firmware checksum."""
+    ensure_firmware_dir()
+
+    if not args.file:
+        print("[-] Usage: hackit-firmware verify <ipsw_file>")
+        print("")
+        print("Available files in", FIRMWARE_DIR)
+        if FIRMWARE_DIR.exists():
+            for f in FIRMWARE_DIR.glob("*"):
+                print(f"  {f.name}")
+        return 1
+
+    filepath = FIRMWARE_DIR / args.file
+
+    if not filepath.exists():
+        print(f"[-] File not found: {filepath}")
+        return 1
+
+    print(f"[*] Computing SHA256 for {args.file}...")
+    sha256 = compute_sha256(filepath)
+
+    print(f"[+] SHA256: {sha256}")
+    print("")
+
+    # Update database with hash
+    db = load_firmware_db()
+    for version, info in db.get("ios_versions", {}).items():
+        for device_id, dev_info in info.get("device_compatibility", {}).items():
+            if dev_info.get("ipsw_file") == args.file:
+                if "checksum_verification" not in db:
+                    db["checksum_verification"] = {}
+                db["checksum_verification"][args.file] = {
+                    "algorithm": "SHA256",
+                    "hash": sha256,
+                    "file_path": str(filepath)
+                }
+                save_firmware_db(db)
+                print("[+] Hash saved to database")
+
+    return 0
+
+
+def cmd_restore(args):
+    """Show restore workflow for device + firmware."""
+    ensure_firmware_dir()
+
+    if not args.device or not args.firmware:
+        print("[-] Usage: hackit-firmware restore <device> <version>")
+        return 1
+
+    db = load_firmware_db()
+
+    # Find device in firmware DB
+    found = False
+    for version, info in db.get("ios_versions", {}).items():
+        if version == args.firmware:
+            for device_id, dev_info in info.get("device_compatibility", {}).items():
+                if args.device in [device_id, dev_info.get("product_type", "")]:
+                    found = True
+                    ipsw_file = dev_info.get("ipsw_file", "")
+                    chip = dev_info.get("chip", "?")
+
+                    print(f"[*] Restore workflow: {dev_info.get('marketing_name', '?')} to iOS {version}")
+                    print("")
+                    print("Prerequisites:")
+                    print(f"  1. Device in DFU mode")
+                    print(f"  2. IPSW file: {FIRMWARE_DIR / ipsw_file}")
+                    print(f"  3. Chip: {chip} (supports checkm8 exploit)")
+                    print("")
+
+                    if Path(FIRMWARE_DIR / ipsw_file).exists():
+                        size_mb = (Path(FIRMWARE_DIR / ipsw_file).stat().st_size / (1024 * 1024))
+                        print(f"File status: ✓ Available ({size_mb:.1f} MB)")
+                    else:
+                        print(f"File status: ✗ Not found at {FIRMWARE_DIR / ipsw_file}")
+
+                    print("")
+                    print("Restore steps:")
+                    print(f"  1. hackit device usb-detect --pid 1220    (verify DFU mode)")
+                    print(f"  2. hackit tool idevicerestore -u {FIRMWARE_DIR / ipsw_file}")
+                    print(f"     OR: hackit tool Legacy-iOS-Kit -r")
+                    print("")
+                    print("Post-restore:")
+                    print(f"  1. hackit jailbreak          (use checkra1n/palera1n)")
+                    print(f"  2. hackit bypass             (iCloud bypass if needed)")
+                    print(f"  3. hackit ssh                (SSH access)")
+
+                    break
+
+    if not found:
+        print(f"[-] Firmware/device combination not found")
+        print(f"    Device: {args.device}, iOS: {args.firmware}")
+        return 1
+
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-firmware", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="List available firmware").set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("info", help="Show firmware details")
+    p.add_argument("version", nargs="?", help="iOS version (e.g., 16.7.10)")
+    p.set_defaults(fn=cmd_info)
+
+    p = sub.add_parser("device", help="Firmware for a device")
+    p.add_argument("device", nargs="?", help="Model ID or product type")
+    p.set_defaults(fn=cmd_device)
+
+    p = sub.add_parser("search", help="Search firmware")
+    p.add_argument("query", nargs="?", help="Version or device to search")
+    p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser("verify", help="Verify firmware checksum")
+    p.add_argument("file", nargs="?", help="IPSW filename")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("restore", help="Show restore workflow")
+    p.add_argument("device", nargs="?", help="Device ID")
+    p.add_argument("firmware", nargs="?", help="iOS version")
+    p.set_defaults(fn=cmd_restore)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

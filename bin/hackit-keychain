@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""
+hackit-keychain -- Pull the iOS keychain from a jailbroken device.
+
+Requires:
+  * Device jailbroken (checkra1n / palera1n) with SSH open (port 22 or 44)
+  * sshpass, iproxy (already installed by hackit doctor)
+  * On the device, keychain-2.db lives at:
+        /var/Keychains/keychain-2.db  (rootful / older jailbreaks)
+        /var/mobile/Library/Keychains/keychain-2.db  (rootless fallback)
+
+What we do:
+  1. Tunnel USB->SSH on port 2222 (try alpine@22 then alpine@44)
+  2. Pull keychain-2.db to keychain/keychain-2.db
+  3. Try to parse readable content (genp table): generic passwords,
+     WiFi keys, some Safari saved logins
+  4. Note which entries are encrypted with per-device keys (unreadable
+     without the device's Secure Enclave)
+
+The keychain is protected in two layers:
+  - Class-key-encrypted blobs (readable off-device with the class keys)
+  - Some entries additionally use the Secure Enclave (never readable off-device)
+
+Usage:
+  sudo hackit-keychain pull                Pull the DB
+  sudo hackit-keychain parse [db]          Parse a pulled DB
+  sudo hackit-keychain full                Pull + parse in one shot
+"""
+
+from __future__ import annotations
+import argparse, os, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+KEYCHAIN_DIR = TOOLKIT_ROOT / "keychain"
+
+class C:
+    R="\033[1;31m";G="\033[1;32m";Y="\033[1;33m";B="\033[0;36m";N="\033[0m"
+def info(m): print(f"{C.Y}[*]{C.N} {m}", flush=True)
+def ok(m):   print(f"{C.G}[+]{C.N} {m}", flush=True)
+def err(m):  print(f"{C.R}[-]{C.N} {m}", file=sys.stderr, flush=True)
+
+def sh(*a, timeout=None, capture=False):
+    if capture:
+        r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    return subprocess.run(list(a), timeout=timeout).returncode
+
+def open_tunnel():
+    """Try SSH on ports 22 then 44; return the working (port, pwd) or None."""
+    for port, pwd in [("22","alpine"), ("44","alpine"),
+                      ("22","dottie"), ("22","root")]:
+        subprocess.run(["pkill", "-f", "iproxy 2222"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(["iproxy", "2222", port],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc, _, _ = sh("sshpass", "-p", pwd, "ssh",
+                      "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=4",
+                      "-p", "2222", "root@localhost", "true",
+                      timeout=8, capture=True)
+        if rc == 0:
+            ok(f"SSH open (device port {port}, pwd '{pwd}')")
+            return port, pwd, proc
+        proc.terminate()
+    return None
+
+def pull_db(args):
+    if os.geteuid() != 0:
+        err("Needs root for USB access. Re-run with sudo."); sys.exit(1)
+    tunnel = open_tunnel()
+    if not tunnel:
+        err("No SSH port answered. Is the device jailbroken?"); sys.exit(1)
+    port, pwd, proc = tunnel
+    try:
+        KEYCHAIN_DIR.mkdir(exist_ok=True)
+        dst = KEYCHAIN_DIR / "keychain-2.db"
+
+        for remote in ("/var/Keychains/keychain-2.db",
+                       "/var/mobile/Library/Keychains/keychain-2.db",
+                       "/private/var/Keychains/keychain-2.db"):
+            info(f"Trying {remote}...")
+            rc = sh("sshpass", "-p", pwd, "scp",
+                    "-o", "StrictHostKeyChecking=no", "-P", "2222",
+                    f"root@localhost:{remote}", str(dst), timeout=60)
+            if rc == 0 and dst.exists() and dst.stat().st_size > 0:
+                ok(f"Pulled to {dst.relative_to(TOOLKIT_ROOT)} "
+                   f"({dst.stat().st_size} bytes)")
+                return dst
+        err("keychain-2.db not found at any known path.")
+        return None
+    finally:
+        proc.terminate()
+
+def parse_db(args):
+    p = Path(args.db) if args.db else KEYCHAIN_DIR / "keychain-2.db"
+    if not p.exists():
+        err(f"No DB at {p}. Run: sudo hackit-keychain pull"); sys.exit(1)
+
+    info(f"Parsing {p}...")
+    try:
+        c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    except sqlite3.DatabaseError as e:
+        err(f"Not a valid SQLite DB: {e}"); sys.exit(1)
+
+    KEYCHAIN_DIR.mkdir(exist_ok=True)
+    report = []
+
+    tables = [r[0] for r in c.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")]
+    report.append(f"Tables: {', '.join(tables)}\n")
+
+    # Common keychain tables: genp (generic), inet (internet), cert, keys
+    for tbl in ("genp", "inet", "cert", "keys"):
+        if tbl not in tables: continue
+        try:
+            cols = [x[1] for x in c.execute(f"PRAGMA table_info({tbl})")]
+            info(f"  {tbl}: {len(cols)} cols, columns: {', '.join(cols[:8])}...")
+            # Grab metadata (non-blob columns) -- svce, acct, agrp, cdat, mdat, labl
+            meta_cols = [x for x in cols
+                         if x in ("svce","acct","agrp","cdat","mdat","labl",
+                                  "srvr","ptcl","atyp","port","desc","comnt")]
+            if not meta_cols: continue
+            sql = f"SELECT {','.join(meta_cols)} FROM {tbl}"
+            rows = c.execute(sql).fetchall()
+            report.append(f"\n=== {tbl} ({len(rows)} entries) ===")
+            report.append(",".join(meta_cols))
+            for r in rows:
+                report.append(",".join(str(x)[:200].replace(",", ";")
+                                       if x is not None else "" for x in r))
+
+            # Save per-table CSV
+            import csv as _csv
+            with (KEYCHAIN_DIR / f"{tbl}.csv").open("w", newline="",
+                    encoding="utf-8") as fh:
+                w = _csv.writer(fh); w.writerow(meta_cols); w.writerows(rows)
+            ok(f"  {tbl}.csv -- {len(rows)} entries")
+        except Exception as e:
+            err(f"  {tbl}: {e}")
+
+    (KEYCHAIN_DIR / "keychain_report.txt").write_text("\n".join(report))
+    ok(f"Report: {KEYCHAIN_DIR}/keychain_report.txt")
+
+    c.close()
+    print()
+    info("Note: 'data' blob columns are encrypted with per-device class keys.")
+    info("Without the device's class-key material (from Secure Enclave), the")
+    info("actual passwords/keys stay encrypted. What you get above is metadata:")
+    info("  * svce = service (e.g. 'AirPort', 'com.apple.account.iTunesStore')")
+    info("  * acct = account (username, WiFi SSID, account ID)")
+    info("  * agrp = access group (which app owns the entry)")
+    info("For real password extraction on jailbroken A5-A11 devices, tools like")
+    info("Keychain-Dumper run ON the device and use SecItemCopyMatching to")
+    info("decrypt via the live class keys. That's a separate on-device workflow.")
+
+def full(args):
+    p = pull_db(args)
+    if p:
+        args.db = str(p); parse_db(args)
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-keychain",
+        description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+    sub.add_parser("pull", help="Pull keychain-2.db from jailbroken device"
+                   ).set_defaults(fn=pull_db)
+    p = sub.add_parser("parse", help="Parse a pulled keychain-2.db")
+    p.add_argument("db", nargs="?", help="Path to keychain-2.db")
+    p.set_defaults(fn=parse_db)
+    sub.add_parser("full", help="pull + parse in one command").set_defaults(fn=full)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

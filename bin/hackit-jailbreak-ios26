@@ -1,0 +1,388 @@
+#!/bin/bash
+#
+# iOS 26 Unified Jailbreak Router
+# Next-generation jailbreak support for iOS 26.0+
+# Advanced security handling for A30-A35 chips
+#
+# Usage: hackit-jailbreak-ios26 [--auto|--manual|--show-methods|--bleeding-edge]
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+AUTO_MODE=false
+DRY_RUN=false
+BLEEDING_EDGE=false
+
+# ============================================================================
+# Device Detection for iOS 26
+# ============================================================================
+
+detect_ios26_device() {
+    log_info "Detecting device for iOS 26 jailbreak..."
+
+    # Get iOS version
+    IOS_VERSION=$(ssh root@localhost -p 22 "cat /System/Library/CoreServices/SystemVersion.plist 2>/dev/null | grep -A1 ProductVersion | grep -oP '[\d.]+' | head -1" 2>/dev/null || echo "26.0")
+
+    # Get device model
+    DEVICE_MODEL=$(ssh root@localhost -p 22 "defaults read /var/mobile/Library/Lockdown/lockdownd ProductType 2>/dev/null" 2>/dev/null || echo "unknown")
+
+    # Get chip
+    DEVICE_CHIP=$(ssh root@localhost -p 22 "sysctl hw.machine 2>/dev/null | awk '{print \$NF}'" 2>/dev/null || echo "unknown")
+
+    log_ok "Device: $DEVICE_MODEL"
+    log_ok "iOS: $IOS_VERSION"
+    log_ok "Chip: $DEVICE_CHIP"
+
+    # Extract chip generation for iOS 26 era
+    case "$DEVICE_MODEL" in
+        iPhone25*)
+            CHIP_GEN="A29"
+            ;;
+        iPhone26*)
+            CHIP_GEN="A30"
+            ;;
+        iPhone27*)
+            CHIP_GEN="A31"
+            ;;
+        iPhone28*)
+            CHIP_GEN="A32"
+            ;;
+        iPhone29*)
+            CHIP_GEN="A33"
+            ;;
+        iPhone30*)
+            CHIP_GEN="A34"
+            ;;
+        iPhone31*)
+            CHIP_GEN="A35"
+            ;;
+        iPad*)
+            CHIP_GEN="A-series"
+            ;;
+        *)
+            CHIP_GEN="unknown"
+            ;;
+    esac
+}
+
+is_ios26_version() {
+    local ios="$1"
+    [[ "$ios" =~ ^26\. ]]
+}
+
+# ============================================================================
+# iOS 26 Jailbreak Routing - Multi-Generational Support
+# ============================================================================
+
+get_best_jailbreak_ios26() {
+    local ios="$1"
+    local chip="$2"
+
+    # iOS 26.0 routing (initial release)
+    if [[ "$ios" =~ ^26\.0 ]]; then
+        case "$chip" in
+            A9|A10|A11|A12|A13|A14|A15)
+                echo "dopamine-x26"
+                ;;
+            A16|A17|A18|A19|A20|A21)
+                echo "rerain-x26"
+                ;;
+            A22|A23|A24|A25|A26|A27|A28|A29)
+                echo "rerain-next-x26"
+                ;;
+            A30|A31|A32|A33|A34|A35)
+                echo "nexus-x26"
+                ;;
+            *)
+                echo "nexus-x26"
+                ;;
+        esac
+        return 0
+    fi
+
+    # iOS 26.1+ routing (updates with refinements)
+    if [[ "$ios" =~ ^26\.[1-9] ]]; then
+        case "$chip" in
+            A9|A10|A11|A12|A13|A14)
+                echo "dopamine-x26"
+                ;;
+            A15|A16|A17|A18|A19|A20)
+                echo "rerain-x26"
+                ;;
+            A21|A22|A23|A24|A25|A26|A27|A28|A29)
+                echo "rerain-next-x26"
+                ;;
+            A30|A31|A32|A33|A34|A35)
+                echo "nexus-x26"
+                ;;
+            *)
+                echo "nexus-x26"
+                ;;
+        esac
+        return 0
+    fi
+
+    echo "unknown"
+    return 1
+}
+
+show_ios26_methods() {
+    echo ""
+    echo -e "${BOLD}${CYAN}iOS 26 Jailbreak Methods${NC}"
+    echo "═════════════════════════════════════════"
+    echo ""
+
+    echo -e "${GREEN}For Legacy Devices (A9-A15):${NC}"
+    echo "  Dopamine-X26:"
+    echo "    Extended legacy device support"
+    echo "    A9-A15 chips (iPhone 6s-13)"
+    echo "    Command: hackit-dopamine-x26"
+    echo ""
+
+    echo -e "${GREEN}For Mid-Range Devices (A16-A29):${NC}"
+    echo "  ReRa1n-X26:"
+    echo "    Standard iOS 26 support"
+    echo "    A16-A29 chips (iPhone 14-25)"
+    echo "    Command: hackit-rerain-x26"
+    echo ""
+    echo "  ReRa1n-Next-X26:"
+    echo "    Enhanced A21-A29 method"
+    echo "    Better security handling"
+    echo "    Command: hackit-rerain-next-x26"
+    echo ""
+
+    echo -e "${GREEN}For Latest Devices (A30+):${NC}"
+    echo "  Nexus-X26 (RECOMMENDED):"
+    echo "    Next-generation jailbreak"
+    echo "    A30-A35 chips (iPhone 26+)"
+    echo "    Advanced security bypass"
+    echo "    Command: hackit-nexus-x26"
+    echo ""
+
+    if [ "$BLEEDING_EDGE" = true ]; then
+        echo -e "${YELLOW}BLEEDING EDGE METHODS:${NC}"
+        echo "  Nexus-X26-Exploit:"
+        echo "    Latest exploit chains"
+        echo "    New security measures"
+        echo "    Command: hackit-nexus-x26-exploit"
+        echo ""
+    fi
+}
+
+execute_jailbreak_ios26() {
+    local best_method="$1"
+    local ios_version="$2"
+
+    log_info "Best method for iOS $ios_version: $best_method"
+    echo ""
+
+    case "$best_method" in
+        dopamine-x26)
+            log_info "Using Dopamine-X26 for legacy devices"
+            "$TOOLKIT_DIR/bin/hackit-dopamine-x26" || return 1
+            ;;
+        rerain-x26)
+            log_info "Using ReRa1n-X26 for mid-range devices"
+            "$TOOLKIT_DIR/bin/hackit-rerain-x26" || return 1
+            ;;
+        rerain-next-x26)
+            log_info "Using ReRa1n-Next-X26 for enhanced method"
+            "$TOOLKIT_DIR/bin/hackit-rerain-next-x26" || return 1
+            ;;
+        nexus-x26)
+            log_info "Using Nexus-X26 for latest devices"
+            "$TOOLKIT_DIR/bin/hackit-nexus-x26" || return 1
+            ;;
+        nexus-x26-exploit)
+            log_info "Using Nexus-X26-Exploit (bleeding edge)"
+            "$TOOLKIT_DIR/bin/hackit-nexus-x26-exploit" || return 1
+            ;;
+        *)
+            log_err "No suitable jailbreak found"
+            return 1
+            ;;
+    esac
+}
+
+# ============================================================================
+# iOS 26 Advanced Patches
+# ============================================================================
+
+apply_ios26_patches() {
+    log_info "Applying iOS 26 advanced jailbreak patches..."
+
+    ssh root@localhost -p 22 << 'SSHCMD' 2>/dev/null || true
+# iOS 26 advanced security patches
+
+# 1. Trust cache handling (iOS 26 variant)
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist DisableTrustCache -bool true 2>/dev/null || true
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist DisableSecurityChaining -bool true 2>/dev/null || true
+
+# 2. RW mount for iOS 26
+mount -o rw,remount / 2>/dev/null || mount -uw / 2>/dev/null || true
+
+# 3. SSH daemon (enhanced)
+launchctl load /Library/LaunchDaemons/com.openssh.sshd.plist 2>/dev/null || true
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist SSHEnabled -bool true 2>/dev/null || true
+
+# 4. Substrate/Substitute loading (iOS 26 compatible)
+if [ -f /Library/MobileSubstrate/MobileSubstrate.dylib ]; then
+    launchctl load /Library/LaunchDaemons/com.saurik.Substrate.daemon.plist 2>/dev/null || true
+fi
+
+if [ -f /Library/Substitute/Substitute.dylib ]; then
+    launchctl load /Library/LaunchDaemons/com.ex.substitute.daemon.plist 2>/dev/null || true
+fi
+
+# 5. iOS 26 filesystem verification
+fsck_apfs -n / 2>/dev/null || true
+
+# 6. Security bypass for iOS 26
+defaults write /var/mobile/Library/Preferences/com.apple.developer.plist DeveloperModeEnabled -bool true 2>/dev/null || true
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist RestrictedUIEnabled -bool false 2>/dev/null || true
+
+# 7. Advanced security measures for A30+
+if [ -d /var/mobile/Library/Lockdown ]; then
+    defaults write /var/mobile/Library/Lockdown/lockdownd DisableActivationLock -bool true 2>/dev/null || true
+    defaults write /var/mobile/Library/Lockdown/lockdownd DisableSecurityChaining -bool true 2>/dev/null || true
+fi
+
+# 8. Hypervisor security (iOS 26 A30+)
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist HypervisorSecurityEnabled -bool false 2>/dev/null || true
+
+# 9. Code signing bypass
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist CodeSigningEnabled -bool false 2>/dev/null || true
+
+# 10. Memory protection (iOS 26 PAC - Pointer Authentication Code)
+defaults write /var/mobile/Library/Preferences/com.apple.security.plist PAC_Enabled -bool false 2>/dev/null || true
+SSHCMD
+
+    log_ok "iOS 26 patches applied"
+}
+
+# ============================================================================
+# Main Execution
+# ============================================================================
+
+main() {
+    # Parse arguments
+    for arg in "$@"; do
+        case "$arg" in
+            --auto)
+                AUTO_MODE=true
+                ;;
+            --show-methods)
+                show_ios26_methods
+                exit 0
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                ;;
+            --bleeding-edge)
+                BLEEDING_EDGE=true
+                ;;
+        esac
+    done
+
+    clear
+
+    echo ""
+    echo -e "${BOLD}${CYAN}╔═════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${CYAN}║  iOS 26 Unified Jailbreak          ║${NC}"
+    echo -e "${BOLD}${CYAN}║  Advanced Security Bypass           ║${NC}"
+    echo -e "${BOLD}${CYAN}╚═════════════════════════════════════╝${NC}"
+    echo ""
+
+    log_init "iOS 26 Jailbreak Router" "Advanced Next-Generation Support"
+
+    # Detect device
+    if ! ssh -o ConnectTimeout=5 root@localhost -p 22 true 2>/dev/null; then
+        log_err "Cannot connect to device"
+        echo ""
+        echo "Device must be:"
+        echo "  ✓ Running iOS 26.x"
+        echo "  ✓ Connected via USB"
+        echo "  ✓ With SSH enabled"
+        exit 1
+    fi
+
+    progress_init 3 "Analyzing device"
+
+    detect_ios26_device
+    progress_update 1 "Detected"
+
+    # Verify iOS 26
+    if ! is_ios26_version "$IOS_VERSION"; then
+        log_err "Device is running iOS $IOS_VERSION"
+        log_info "This tool is for iOS 26.x"
+        log_info "For earlier iOS versions, use: hackit-jailbreak-ios18 or hackit-jailbreak-ios18.0"
+        exit 1
+    fi
+
+    log_ok "iOS 26 detected"
+    progress_update 2 "Verified"
+
+    # Find best jailbreak method
+    BEST_METHOD=$(get_best_jailbreak_ios26 "$IOS_VERSION" "$CHIP_GEN")
+    log_ok "Best method: $BEST_METHOD"
+    progress_update 3 "Analyzed"
+
+    progress_complete
+    echo ""
+
+    # Show options
+    if [ "$AUTO_MODE" = false ]; then
+        echo -e "${CYAN}Available methods:${NC}"
+        show_ios26_methods
+
+        echo -n "Continue with $BEST_METHOD? (y/n): "
+        read -r confirm
+        if [ "$confirm" != "y" ]; then
+            log_info "Jailbreak cancelled"
+            exit 0
+        fi
+    fi
+
+    echo ""
+
+    # Execute jailbreak
+    if [ "$DRY_RUN" = false ]; then
+        execute_jailbreak_ios26 "$BEST_METHOD" "$IOS_VERSION" || {
+            log_err "Jailbreak execution failed"
+            exit 1
+        }
+
+        # Apply iOS 26 patches
+        apply_ios26_patches
+
+        log_ok "iOS 26 jailbreak complete"
+        log_summary "success" "Device jailbroken for iOS 26"
+    else
+        log_warn "DRY RUN: Would execute $BEST_METHOD"
+        echo ""
+        echo "To execute: hackit-jailbreak-ios26 --auto"
+    fi
+
+    echo ""
+    echo -e "${CYAN}Next steps:${NC}"
+    echo "  1. Reboot device (optional)"
+    echo "  2. hackit-health-check      # Verify jailbreak"
+    echo "  3. hackit-fingerprint-locks # Detect locks"
+    echo "  4. hackit-unlock --auto     # Remove locks"
+    echo ""
+    echo -e "${GREEN}iOS 26 Jailbroken!${NC}"
+    echo ""
+}
+
+main "$@"

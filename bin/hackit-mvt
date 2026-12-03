@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""
+hackit-mvt -- Malware/spyware detection.
+
+Wraps Amnesty International's Mobile Verification Toolkit (MVT) plus
+adds our own suspicious-profile scanner.
+
+MVT does IOC scanning for Pegasus, Predator, and other mercenary
+spyware. Uses the Stalkerware Indicators Of Compromise (STIX) database.
+
+Our extra scanner looks for:
+  * Installed configuration profiles (MDM, root CA installs)
+  * Unusual URL schemes / bundle identifiers
+  * Recently added system apps
+  * Jailbreak detection tampering (things that look like malware
+    trying to hide, distinct from a legit user jailbreak)
+
+Usage:
+  hackit-mvt install                    Install MVT via pip
+  hackit-mvt scan-backup <backup_dir>   Run MVT on an unencrypted backup
+  hackit-mvt scan-fs <fs_dir>           Run MVT on a filesystem dump
+  hackit-mvt scan-profiles <backup>     Our own profile scanner
+"""
+from __future__ import annotations
+import argparse, plistlib, subprocess, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def sh(*a, check=False):
+    return subprocess.run(list(a), check=check)
+
+def install(args):
+    print("[*] Installing MVT (Mobile Verification Toolkit)...")
+    sh("python3","-m","pip","install","--break-system-packages","--upgrade",
+       "mvt")
+    print("[+] Run: mvt-ios --help")
+    print("[+] Or:  hackit-mvt scan-backup <path>")
+
+def scan_backup(args):
+    print(f"[*] MVT scanning backup at {args.backup}...")
+    out = TOOLKIT_ROOT / "mvt_results"
+    out.mkdir(exist_ok=True)
+    sh("mvt-ios","check-backup", args.backup,
+       "--output", str(out),
+       "--iocs", "https://raw.githubusercontent.com/AmnestyTech/investigations/master/2021-07-18_nso/pegasus.stix2",
+       "--iocs", "https://raw.githubusercontent.com/Te-k/stalkerware-indicators/master/generated/stalkerware.stix2")
+
+def scan_fs(args):
+    print(f"[*] MVT scanning filesystem dump at {args.fs_dir}...")
+    out = TOOLKIT_ROOT / "mvt_results"
+    out.mkdir(exist_ok=True)
+    sh("mvt-ios","check-fs", args.fs_dir, "--output", str(out))
+
+def scan_profiles(args):
+    """Our own scanner: dump installed config profiles from a backup and
+    flag anything suspicious (root CA installs, MDM, dev profiles, etc.)."""
+    b = Path(args.backup)
+    if not b.is_dir():
+        print(f"[-] Not a dir: {b}"); sys.exit(1)
+    manifest = b / "Manifest.db"
+    if not manifest.exists():
+        print(f"[-] No Manifest.db in {b}"); sys.exit(1)
+
+    import sqlite3
+    c = sqlite3.connect(str(manifest))
+    # Find profile files in the ConfigurationProfiles domain
+    print("[*] Scanning for installed configuration profiles...")
+    rows = c.execute("""
+        SELECT fileID, domain, relativePath FROM Files
+        WHERE domain LIKE '%ConfigurationProfiles%'
+           OR relativePath LIKE '%.mobileconfig'
+           OR relativePath LIKE 'Library/ConfigurationProfiles/%'""").fetchall()
+    print(f"[+] Found {len(rows)} profile-related file(s)")
+
+    out = TOOLKIT_ROOT / "profile_scan"
+    out.mkdir(exist_ok=True)
+    findings = []
+    for fid, domain, rp in rows:
+        p = b / fid[:2] / fid
+        if not p.exists(): continue
+        try:
+            with p.open("rb") as fh: data = plistlib.load(fh)
+        except Exception:
+            data = {"_raw": p.read_bytes()[:500].hex()}
+        # Copy to output
+        (out / f"{Path(rp).name or fid}").write_text(
+            plistlib.dumps(data).decode("utf-8","replace")
+            if isinstance(data, dict) else str(data))
+
+        # Sniff for suspicious things
+        text = plistlib.dumps(data).decode("utf-8","ignore") \
+               if isinstance(data,dict) else str(data)
+        low = text.lower()
+        flags = []
+        if "com.apple.security.pkcs12" in low or "payloadcontent" in low and "certificate" in low:
+            flags.append("INSTALLS_CERTIFICATE")
+        if "mdm" in low or "com.apple.mdm" in low:
+            flags.append("MDM_ENROLLMENT")
+        if "vpn" in low and "onDemand" in text:
+            flags.append("ON_DEMAND_VPN")
+        if "com.apple.security.root" in low:
+            flags.append("ROOT_CA_INSTALL")
+        if "restrictions" in low:
+            flags.append("DEVICE_RESTRICTIONS")
+        if any(x in low for x in ("hackingteam","nso","cellebrite","fingerprint","pegasus")):
+            flags.append("KNOWN_SPYWARE_STRING")
+        findings.append({"path": rp, "flags": flags,
+                         "size": p.stat().st_size})
+
+    import json
+    (out / "findings.json").write_text(json.dumps(findings, indent=2))
+    print(f"\n=== Suspicious profile findings ===")
+    for f in findings:
+        if f["flags"]:
+            print(f"  {f['path']}")
+            for fl in f["flags"]: print(f"    -> {fl}")
+    print(f"\n[+] Full output: {out}/")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-mvt")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("install").set_defaults(fn=install)
+    p = sub.add_parser("scan-backup"); p.add_argument("backup"); p.set_defaults(fn=scan_backup)
+    p = sub.add_parser("scan-fs");     p.add_argument("fs_dir"); p.set_defaults(fn=scan_fs)
+    p = sub.add_parser("scan-profiles"); p.add_argument("backup"); p.set_defaults(fn=scan_profiles)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

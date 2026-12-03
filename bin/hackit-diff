@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""
+hackit-diff -- Compare two backups (or two forensic extractions) of the
+same device and show what changed.
+
+Usage:
+  hackit-diff <old_forensics_dir> <new_forensics_dir> [--out DIR]
+  hackit-diff --backups <old_backup> <new_backup>
+
+Produces:
+  diff/<name>/added.csv       Rows present in NEW but not OLD (per artifact)
+  diff/<name>/removed.csv     Rows present in OLD but not NEW
+  diff/<name>/changed.csv     Rows present in both but with different fields
+  diff/<name>/summary.html    Human-readable diff report
+"""
+import argparse, csv, hashlib, html, subprocess, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+DIFF_ROOT    = TOOLKIT_ROOT / "diff"
+
+def row_key(row):
+    """Stable hash of a row (order-preserving)."""
+    return hashlib.sha256("|".join(map(str, row)).encode()).hexdigest()
+
+def read_csv_rows(p):
+    if not p.exists(): return None, []
+    with p.open(encoding="utf-8", newline="") as f:
+        r = csv.reader(f); hdr = next(r, None); rows = list(r)
+    return hdr, rows
+
+def diff_one_csv(old_p, new_p, out_dir):
+    old_hdr, old_rows = read_csv_rows(old_p)
+    new_hdr, new_rows = read_csv_rows(new_p)
+    if not new_hdr and not old_hdr: return None
+    if new_hdr is None:  # deleted whole file
+        return {"deleted_file": old_p.name, "added": 0, "removed": len(old_rows)}
+    if old_hdr is None:  # brand-new file
+        return {"new_file": new_p.name, "added": len(new_rows), "removed": 0}
+
+    old_map = {row_key(r): r for r in old_rows}
+    new_map = {row_key(r): r for r in new_rows}
+    added   = [new_map[k] for k in new_map if k not in old_map]
+    removed = [old_map[k] for k in old_map if k not in new_map]
+
+    if added:
+        with (out_dir / f"{new_p.stem}_added.csv").open("w", newline="") as f:
+            w = csv.writer(f); w.writerow(new_hdr); w.writerows(added)
+    if removed:
+        with (out_dir / f"{new_p.stem}_removed.csv").open("w", newline="") as f:
+            w = csv.writer(f); w.writerow(old_hdr); w.writerows(removed)
+    return {"file": new_p.name, "added": len(added), "removed": len(removed)}
+
+def cmd_diff(args):
+    old = Path(args.old); new = Path(args.new)
+    if not old.is_dir() or not new.is_dir():
+        print("[-] Both paths must be directories."); sys.exit(1)
+    name = f"{old.name}_vs_{new.name}"
+    out = DIFF_ROOT / name if not args.out else Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    print(f"[*] Diffing {old} vs {new}")
+    all_files = set(p.name for p in old.glob("*.csv")) | \
+                set(p.name for p in new.glob("*.csv"))
+    summary = []
+    for name_ in sorted(all_files):
+        r = diff_one_csv(old / name_, new / name_, out)
+        if r: summary.append(r)
+
+    # HTML summary
+    rows_html = ""
+    for s in summary:
+        f = s.get("file") or s.get("new_file") or s.get("deleted_file")
+        rows_html += (f"<tr><td>{html.escape(f)}</td>"
+                      f"<td class='add'>+{s.get('added',0)}</td>"
+                      f"<td class='rem'>-{s.get('removed',0)}</td></tr>")
+    html_page = f"""<!DOCTYPE html><html><head><meta charset='utf-8'>
+<title>Diff: {html.escape(name)}</title>
+<style>body{{font-family:sans-serif;max-width:900px;margin:20px auto;}}
+table{{border-collapse:collapse;width:100%;}}
+td,th{{border:1px solid #ccc;padding:6px 10px;}}
+th{{background:#eee;}}.add{{color:#080;}}.rem{{color:#a00;}}</style>
+</head><body>
+<h1>Backup Diff Report</h1>
+<p><b>Old:</b> {html.escape(str(old))}<br>
+   <b>New:</b> {html.escape(str(new))}</p>
+<table><tr><th>Artifact</th><th>Added</th><th>Removed</th></tr>
+{rows_html}</table>
+<p>Full row-level diffs are in this directory as
+<code>&lt;artifact&gt;_added.csv</code> / <code>_removed.csv</code></p>
+</body></html>"""
+    (out / "summary.html").write_text(html_page)
+    print(f"[+] Wrote diff report at {out}/")
+
+def cmd_diff_backups(args):
+    # Extract both first, then diff
+    print("[*] Running hackit-forensics on both backups first...")
+    for b in (args.old, args.new):
+        subprocess.run([str(TOOLKIT_ROOT/"bin"/"hackit-forensics"), b], check=False)
+    old_f = TOOLKIT_ROOT / "forensics" / Path(args.old).name
+    new_f = TOOLKIT_ROOT / "forensics" / Path(args.new).name
+    args.old = str(old_f); args.new = str(new_f)
+    args.out = None
+    cmd_diff(args)
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-diff")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("dirs", help="Diff two forensics/ directories")
+    p.add_argument("old"); p.add_argument("new"); p.add_argument("--out")
+    p.set_defaults(fn=cmd_diff)
+    p = sub.add_parser("backups", help="Extract then diff two raw backups")
+    p.add_argument("old"); p.add_argument("new")
+    p.set_defaults(fn=cmd_diff_backups)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+#!/bin/sh
+# bin/hackit — sole entry point. Aliases live here so surfaces cannot drift.
+set -u
+T=${TR4MPASS_BIN:-$(dirname "$0")/../build/tr4mpass}
+case ${1:-} in
+    doctor)    shift; exec "$T" health "$@" ;;
+    report)    shift; exec "$T" report "$@" ;;
+    bypass)    shift; exec "$T" bypass "$@" ;;
+    preflight) shift; exec "$T" preflight "$@" ;;
+    "")        exec "$T" --help ;;
+    *)         exec "$T" "$@" ;;
+esac

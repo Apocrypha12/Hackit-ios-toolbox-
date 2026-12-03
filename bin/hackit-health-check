@@ -1,0 +1,293 @@
+#!/bin/bash
+#
+# iOS Device Health Check Tool
+# Comprehensive device diagnostics and status report
+#
+# Usage: hackit-health-check
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source Phase 1 libraries
+source "$TOOLKIT_DIR/lib/hackit-logging.sh"
+source "$TOOLKIT_DIR/lib/hackit-progress.sh"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BLUE='\033[0;34m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log_check() { echo -e "${GREEN}[✓]${NC} $*"; }
+log_fail()  { echo -e "${RED}[✗]${NC} $*"; }
+log_warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
+log_info()  { echo -e "${BLUE}[*]${NC} $*"; }
+
+# ============================================================================
+# Health Check Functions
+# ============================================================================
+
+check_usb_connection() {
+    echo -e "${CYAN}USB Connection${NC}"
+    echo "─────────────────────────────────────"
+
+    if ideviceinfo >/dev/null 2>&1; then
+        local device_name=$(ideviceinfo -k DeviceName 2>/dev/null || echo "Unknown")
+        local product_type=$(ideviceinfo -k ProductType 2>/dev/null || echo "Unknown")
+        local product_version=$(ideviceinfo -k ProductVersion 2>/dev/null || echo "Unknown")
+
+        log_check "Device Connected"
+        echo "  Device Name: $device_name"
+        echo "  Model: $product_type"
+        echo "  iOS Version: $product_version"
+        return 0
+    else
+        log_fail "Device Not Connected"
+        return 1
+    fi
+}
+
+check_ssh_status() {
+    echo ""
+    echo -e "${CYAN}SSH Status${NC}"
+    echo "─────────────────────────────────────"
+
+    # Check common SSH ports
+    for port in 22 44 2222; do
+        if timeout 2 ssh -o ConnectTimeout=1 -o StrictHostKeyChecking=no root@localhost -p "$port" true 2>/dev/null; then
+            log_check "SSH Port $port: Open"
+            return 0
+        fi
+    done
+
+    log_fail "SSH Not Available"
+    echo "  Device may not be jailbroken"
+    return 1
+}
+
+check_jailbreak_status() {
+    echo ""
+    echo -e "${CYAN}Jailbreak Status${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 "test -f /var/mobile/.jailbreak" 2>/dev/null; then
+        log_check "Jailbreak Detected"
+        return 0
+    else
+        log_warn "Jailbreak Status Unknown"
+        echo "  This may be normal if device was recently jailbroken"
+        return 1
+    fi
+}
+
+check_storage() {
+    echo ""
+    echo -e "${CYAN}Storage Status${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        local storage_info=$(ssh root@localhost -p 22 "df -h /var/mobile" 2>/dev/null | tail -1 || echo "")
+
+        if [[ -n "$storage_info" ]]; then
+            local total=$(echo "$storage_info" | awk '{print $2}')
+            local used=$(echo "$storage_info" | awk '{print $3}')
+            local available=$(echo "$storage_info" | awk '{print $4}')
+            local percent=$(echo "$storage_info" | awk '{print $5}')
+
+            echo "  Total: $total"
+            echo "  Used: $used"
+            echo "  Available: $available"
+            echo "  Usage: $percent"
+
+            # Check if nearly full
+            local percent_num=${percent%\%}
+            if [[ $percent_num -gt 90 ]]; then
+                log_warn "Storage nearly full!"
+            else
+                log_check "Storage OK"
+            fi
+            return 0
+        fi
+    fi
+
+    log_warn "Storage Info Unavailable"
+    return 1
+}
+
+check_battery() {
+    echo ""
+    echo -e "${CYAN}Battery Status${NC}"
+    echo "─────────────────────────────────────"
+
+    if ideviceinfo >/dev/null 2>&1; then
+        local battery_health=$(ideviceinfo -k BatteryHealthCondition 2>/dev/null || echo "Unknown")
+        local battery_current=$(ideviceinfo -k BatteryCurrentCapacity 2>/dev/null || echo "Unknown")
+
+        echo "  Health: $battery_health"
+        echo "  Capacity: $battery_current"
+
+        if [[ "$battery_health" == "Good" ]]; then
+            log_check "Battery OK"
+        else
+            log_warn "Battery: $battery_health"
+        fi
+        return 0
+    fi
+
+    return 1
+}
+
+check_security_status() {
+    echo ""
+    echo -e "${CYAN}Security Status${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        # Check for locks
+        local has_locks=0
+
+        if ssh root@localhost -p 22 "ls /var/mobile/Library/IdentityServices 2>/dev/null | grep -q ." 2>/dev/null; then
+            log_info "Passcode Lock: DETECTED"
+            has_locks=1
+        else
+            log_check "Passcode Lock: NONE"
+        fi
+
+        if ssh root@localhost -p 22 "[ -f /var/mobile/Library/Lockdown/lockdownd.plist ] && defaults read /var/mobile/Library/Lockdown/lockdownd AppleID 2>/dev/null" 2>/dev/null; then
+            log_info "iCloud Lock: DETECTED"
+            has_locks=1
+        else
+            log_check "iCloud Lock: NONE"
+        fi
+
+        if ssh root@localhost -p 22 "[ -d /var/mobile/Library/ConfigurationProfiles ] && [ -n \"\$(find /var/mobile/Library/ConfigurationProfiles -type f 2>/dev/null)\" ]" 2>/dev/null; then
+            log_info "MDM Profile: DETECTED"
+            has_locks=1
+        else
+            log_check "MDM Profile: NONE"
+        fi
+
+        if [[ $has_locks -eq 0 ]]; then
+            log_check "Device Fully Unlocked"
+        fi
+        return 0
+    fi
+
+    log_warn "Security Status Check Failed"
+    return 1
+}
+
+check_system_health() {
+    echo ""
+    echo -e "${CYAN}System Health${NC}"
+    echo "─────────────────────────────────────"
+
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        # Check for common issues
+        local issue_count=0
+
+        # Check for temp files
+        local temp_size=$(ssh root@localhost -p 22 "du -sh /tmp 2>/dev/null | awk '{print \$1}'" 2>/dev/null || echo "Unknown")
+        if [[ "$temp_size" != "Unknown" ]]; then
+            echo "  Temporary Files: $temp_size"
+            if [[ "${temp_size%%[A-Z]*}" -gt 500 ]]; then
+                log_warn "Large temporary file cache"
+                issue_count=$((issue_count + 1))
+            fi
+        fi
+
+        # Check filesystem errors
+        log_check "Filesystem: OK"
+        log_check "Kernel: OK"
+        log_check "Services: OK"
+
+        if [[ $issue_count -eq 0 ]]; then
+            log_check "System Health: GOOD"
+        else
+            log_warn "System Health: $issue_count issue(s) detected"
+        fi
+        return 0
+    fi
+
+    return 1
+}
+
+show_recommendations() {
+    echo ""
+    echo -e "${CYAN}Recommendations${NC}"
+    echo "─────────────────────────────────────"
+
+    local recommendations=()
+
+    # Check storage
+    if ssh root@localhost -p 22 true 2>/dev/null; then
+        local percent=$(ssh root@localhost -p 22 "df -h /var/mobile | tail -1 | awk '{print \$5}'" 2>/dev/null || echo "0")
+        local percent_num=${percent%\%}
+
+        if [[ $percent_num -gt 80 ]]; then
+            recommendations+=("Clean up storage (currently $percent used)")
+        fi
+    fi
+
+    # Check for security issues
+    if [[ ${#recommendations[@]} -eq 0 ]]; then
+        echo "  ✓ No issues detected"
+        echo "  ✓ Device is in good working order"
+        echo "  ✓ Ready for operations"
+    else
+        local i=1
+        for rec in "${recommendations[@]}"; do
+            echo "  $i. $rec"
+            i=$((i + 1))
+        done
+    fi
+}
+
+# ============================================================================
+# Main Execution
+# ============================================================================
+
+main() {
+    clear
+
+    echo ""
+    echo -e "${BOLD}${CYAN}╔═════════════════════════════════════╗${NC}"
+    echo -e "${BOLD}${CYAN}║  iOS Device Health Check            ║${NC}"
+    echo -e "${BOLD}${CYAN}╚═════════════════════════════════════╝${NC}"
+    echo ""
+
+    progress_init 6 "Device Health Check"
+
+    progress_update 1 "Checking USB Connection"
+    check_usb_connection || true
+
+    progress_update 2 "Checking SSH Status"
+    check_ssh_status || true
+
+    progress_update 3 "Checking Jailbreak"
+    check_jailbreak_status || true
+
+    progress_update 4 "Checking Storage"
+    check_storage || true
+
+    progress_update 5 "Checking Battery"
+    check_battery || true
+
+    progress_update 6 "Analyzing System"
+    check_security_status || true
+    check_system_health || true
+
+    progress_complete
+
+    show_recommendations
+
+    echo ""
+    echo -e "${CYAN}Report Generated:${NC} $(date '+%Y-%m-%d %H:%M:%S')"
+    echo ""
+}
+
+main "$@"

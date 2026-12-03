@@ -1,0 +1,28 @@
+#!/bin/bash
+# Checkra1n A5-A11 Jailbreak Wrapper
+# Note: iPhone XR (A12) NOT supported by checkra1n
+
+DEVICE="${1:-iPhone11,8}"
+IOS="${2:-18.7.10}"
+
+echo "╔═══════════════════════════════════════════════════════╗"
+echo "║           Checkra1n Bootrom Exploitation             ║"
+echo "║          A5-A11 (NOT compatible with A12)            ║"
+echo "╚═══════════════════════════════════════════════════════╝"
+echo ""
+
+if [[ "$DEVICE" == "iPhone11,8" || "$DEVICE" == *"A12"* ]]; then
+    echo "[✗] ERROR: Checkra1n does NOT support A12 (iPhone XR)"
+    echo "[!] Device: $DEVICE (A12 chip)"
+    echo "[!] Checkra1n: A5-A11 only"
+    echo ""
+    echo "Use instead:"
+    echo "  • Dopamine (A12+)"
+    echo "  • ReRa1n (A12-A16)"
+    echo "  • Serotonin (A15-A16)"
+    exit 1
+fi
+
+echo "[*] Checkra1n would jailbreak: $DEVICE on iOS $IOS"
+echo "[*] Using bootrom exploit (checkm8)"
+exit 0

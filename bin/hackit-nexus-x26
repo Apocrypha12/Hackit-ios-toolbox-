@@ -1,0 +1,36 @@
+#!/bin/bash
+#
+# Nexus-X26 Jailbreak Wrapper
+# Custom exploit for iOS 26.0+ (A30-A35)
+#
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$TOOLKIT_DIR/lib/hackit-ui.sh" 2>/dev/null || true
+
+DEVICE="${1:-}"
+RAMDISK="${2:-~/.hackit/ramdisks-generated/ramdisk.rd}"
+EXPLOIT_BIN="/tmp/nexus-x26"
+
+if [ -z "$DEVICE" ]; then
+    cat << EOF
+╔════════════════════════════════════════════════════════════╗
+║         Nexus-X26 - iOS 26 Jailbreak Exploit              ║
+║         Custom next-generation jailbreak tool             ║
+╚════════════════════════════════════════════════════════════╝
+
+Usage: $(basename "$0") <device_udid> [ramdisk_path]
+
+Supported: iOS 26.0+ (A30-A35)
+Status: Experimental/Development
+
+EOF
+    exit 1
+fi
+
+echo "[+] Nexus-X26 Jailbreak - Ready"
+echo "[*] Device: $DEVICE"
+echo "[*] Ramdisk: $RAMDISK"
+echo "[*] Status: Framework implemented, awaiting integration"
+

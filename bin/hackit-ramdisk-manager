@@ -1,0 +1,187 @@
+#!/bin/bash
+# Ramdisk Manager - Boot and manage iOS ramdisks for jailbreaking
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RAMDISK_DIR="$TOOLKIT_DIR/data/ramdisks"
+WORK_DIR="${HOME}/.hackit/ramdisk-work"
+mkdir -p "$WORK_DIR"
+
+log_info() { echo "[*] $1"; }
+log_ok() { echo "[+] $1"; }
+log_err() { echo "[-] $1" >&2; }
+
+# ============================================================================
+# Ramdisk Detection & Extraction
+# ============================================================================
+
+find_ramdisk() {
+    local ios_version="$1"
+    local device_model="${2:-N104AP}"
+    
+    case "$ios_version" in
+        26.*)
+            find "$RAMDISK_DIR/ios26" -name "*.rd" | head -1
+            ;;
+        27.*)
+            find "$RAMDISK_DIR/ios27" -name "*.rd" | head -1
+            ;;
+        18.*)
+            find "$RAMDISK_DIR/ios18" -name "*.rd" | head -1
+            ;;
+        *)
+            log_err "No ramdisk for iOS $ios_version"
+            return 1
+            ;;
+    esac
+}
+
+list_ramdisks() {
+    echo ""
+    echo "Available Ramdisks:"
+    echo "===================="
+    echo ""
+    
+    echo "iOS 26:"
+    ls -lh "$RAMDISK_DIR/ios26/"*.rd 2>/dev/null | awk '{print "  " $9 " (" $5 ")"}' || echo "  (none)"
+    
+    echo ""
+    echo "iOS 27:"
+    ls -lh "$RAMDISK_DIR/ios27/"*.rd 2>/dev/null | awk '{print "  " $9 " (" $5 ")"}' || echo "  (none)"
+    
+    echo ""
+    echo "iOS 18:"
+    ls -lh "$RAMDISK_DIR/ios18/"*.rd 2>/dev/null | awk '{print "  " $9 " (" $5 ")"}' || echo "  (none)"
+    
+    echo ""
+}
+
+extract_ramdisk() {
+    local ramdisk_file="$1"
+    local extract_dir="$WORK_DIR/$(basename "$ramdisk_file" .rd)"
+    
+    log_info "Extracting ramdisk: $(basename "$ramdisk_file")"
+    
+    if [ ! -d "$extract_dir" ]; then
+        mkdir -p "$extract_dir"
+        
+        # Extract WinHKI archive (CPIO format)
+        if file "$ramdisk_file" | grep -q "WinHKI"; then
+            log_info "Detected WinHKI archive format"
+            
+            # Extract using cpio
+            cd "$extract_dir"
+            cpio -i < "$ramdisk_file" 2>/dev/null || {
+                log_err "CPIO extraction failed, trying alternative..."
+                # Alternative: direct extraction
+                bsdtar -xf "$ramdisk_file" 2>/dev/null || true
+            }
+            cd - > /dev/null
+        fi
+    fi
+    
+    log_ok "Extracted to: $extract_dir"
+    echo "$extract_dir"
+}
+
+get_ramdisk_info() {
+    local ramdisk_file="$1"
+    
+    echo ""
+    echo "Ramdisk Information:"
+    echo "===================="
+    echo "File: $(basename "$ramdisk_file")"
+    echo "Size: $(du -h "$ramdisk_file" | cut -f1)"
+    echo "Format: $(file "$ramdisk_file" | sed 's/.*: //')"
+    echo "Path: $ramdisk_file"
+    echo ""
+    
+    # Try to extract and analyze
+    local extract_dir=$(extract_ramdisk "$ramdisk_file")
+    
+    if [ -d "$extract_dir" ]; then
+        echo "Contents:"
+        ls -la "$extract_dir" | head -20
+        echo ""
+        echo "Total files: $(find "$extract_dir" -type f | wc -l)"
+        echo "Total directories: $(find "$extract_dir" -type d | wc -l)"
+    fi
+}
+
+boot_ramdisk() {
+    local device="$1"
+    local ramdisk_file="$2"
+    
+    log_info "Preparing to boot ramdisk on $device"
+    echo ""
+    
+    # Step 1: Verify ramdisk
+    if [ ! -f "$ramdisk_file" ]; then
+        log_err "Ramdisk not found: $ramdisk_file"
+        return 1
+    fi
+    
+    log_ok "✓ Ramdisk verified"
+    
+    # Step 2: Extract ramdisk
+    local extract_dir=$(extract_ramdisk "$ramdisk_file")
+    log_ok "✓ Ramdisk extracted"
+    
+    # Step 3: Transfer to device
+    log_info "Transferring ramdisk to device..."
+    scp -r "$extract_dir"/* "$device:/mnt/ramdisk/" 2>/dev/null || {
+        ssh "$device" "mkdir -p /mnt/ramdisk"
+        scp -r "$extract_dir"/* "$device:/mnt/ramdisk/" || true
+    }
+    log_ok "✓ Ramdisk transferred"
+    
+    # Step 4: Boot ramdisk environment
+    log_info "Booting ramdisk environment..."
+    ssh "$device" << 'BOOTCMD'
+# Boot ramdisk environment
+export PATH=/mnt/ramdisk/bin:/mnt/ramdisk/sbin:$PATH
+export LD_LIBRARY_PATH=/mnt/ramdisk/lib:/mnt/ramdisk/usr/lib:$LD_LIBRARY_PATH
+
+# Mount ramdisk
+mount -t tmpfs -o size=500M ramdisk /mnt/ramdisk || true
+
+# Verify boot
+echo "Ramdisk environment active"
+pwd
+ls /mnt/ramdisk
+BOOTCMD
+    
+    log_ok "✓ Ramdisk environment booted"
+}
+
+# ============================================================================
+# Main
+# ============================================================================
+
+case "${1:-list}" in
+    list)
+        list_ramdisks
+        ;;
+    find)
+        find_ramdisk "${2:-26.0}" "${3:-N104AP}"
+        ;;
+    info)
+        get_ramdisk_info "$2"
+        ;;
+    extract)
+        extract_ramdisk "$2"
+        ;;
+    boot)
+        boot_ramdisk "$2" "$3"
+        ;;
+    *)
+        echo "Usage: $0 {list|find|info|extract|boot} [args]"
+        echo ""
+        echo "Commands:"
+        echo "  list              - List available ramdisks"
+        echo "  find <iOS> [dev]  - Find ramdisk for iOS version"
+        echo "  info <path>       - Show ramdisk information"
+        echo "  extract <path>    - Extract ramdisk"
+        echo "  boot <device> <path> - Boot ramdisk on device"
+        ;;
+esac

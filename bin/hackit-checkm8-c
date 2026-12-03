@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""
+hackit-checkm8-c -- Optimized C rewrite of checkm8 exploit (A10-limited reference).
+
+This is a C implementation of the checkm8 BootROM exploit, optimized for
+compatibility and performance. It's primarily useful as a reference implementation
+or for devices where the Python ipwndfu or checkra1n have compatibility issues.
+
+IMPORTANT LIMITATIONS:
+  - Linux-only (no macOS/Windows support)
+  - Currently A10 chip support only
+  - Hardcoded AES payload (not fully configurable yet)
+  - Research/reference quality (not production-ready like checkra1n)
+
+For most use cases, prefer:
+  - checkra1n (full-featured jailbreak)
+  - gaster (alternative checkm8 exploit in C)
+  - palera1n (modern checkm8-based jailbreak)
+
+This tool is useful for:
+  - Understanding checkm8 exploit structure
+  - Testing alternative exploit paths
+  - Research and education on BootROM vulnerabilities
+
+Subcommands:
+  check      Verify build system + dependencies
+  build      Compile checkm8-c from source
+  info       Print module information
+  run        Execute checkm8_remote (device must be in DFU)
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).parent.parent
+CHECKM8_C_DIR = TOOLKIT_ROOT / "tools" / "checkm8-c"
+BUILD_DIR = CHECKM8_C_DIR / "build"
+BINARY = BUILD_DIR / "checkm8_remote" / "checkm8_remote"
+
+
+def sh_out(*a, timeout=120):
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def cmd_check(args):
+    """Verify build system and dependencies."""
+    print("[*] Checking checkm8-c prerequisites...")
+    print("")
+
+    print("[*] Checking build tools...")
+    for tool in ["cmake", "make", "gcc", "g++"]:
+        rc, _, _ = sh_out("which", tool)
+        if rc != 0:
+            print(f"[-] {tool} not found")
+            return 1
+        print(f"[+] {tool} found")
+
+    print("")
+    print("[*] Checking CMake configuration...")
+    if (CHECKM8_C_DIR / "CMakeLists.txt").exists():
+        print("[+] CMakeLists.txt found")
+    else:
+        print("[-] CMakeLists.txt not found")
+        return 1
+
+    print("")
+    print("[*] Build status:")
+    if BINARY.exists():
+        size = BINARY.stat().st_size
+        print(f"[+] Compiled binary exists: {BINARY} ({size} bytes)")
+    else:
+        print(f"[-] Binary not found: {BINARY}")
+        print("[*] Run: hackit-checkm8-c build")
+
+    return 0
+
+
+def cmd_build(args):
+    """Compile checkm8-c from source."""
+    print("[*] Building checkm8-c...")
+    print("")
+
+    # Check if CMakeCache.txt needs regeneration
+    if not BUILD_DIR.exists():
+        print(f"[*] Creating build directory: {BUILD_DIR}")
+        BUILD_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("[*] Running cmake...")
+    rc, out, err = sh_out("cmake", "..", cwd=str(BUILD_DIR))
+    if rc != 0:
+        print(f"[-] cmake failed:\n{err}")
+        return 1
+    print("[+] cmake succeeded")
+
+    print("[*] Running make...")
+    rc, out, err = sh_out("make", "-j4", cwd=str(BUILD_DIR))
+    if rc != 0:
+        print(f"[-] make failed:\n{err}")
+        return 1
+    print("[+] make succeeded")
+
+    if BINARY.exists():
+        size = BINARY.stat().st_size
+        print(f"[+] Binary built: {BINARY} ({size} bytes)")
+    else:
+        print("[-] Build completed but binary not found")
+        return 1
+
+    return 0
+
+
+def cmd_info(args):
+    """Print module information."""
+    print("[*] checkm8-c project structure:")
+    print("")
+    print("  checkm8_remote/       Main executable (checkm8_remote)")
+    print("  checkm8_libusb/       USB communication library")
+    print("  checkm8_payloads/     Custom payload modules")
+    print("  checkm8_arduino/      Arduino integration (experimental)")
+    print("")
+    print("[*] Current limitations:")
+    print("  - Linux-only (not macOS/Windows)")
+    print("  - A10 chip support only")
+    print("  - Hardcoded AES payload (not fully configurable)")
+    print("  - Research quality (prefer checkra1n for production use)")
+    print("")
+    print("[*] Dependencies:")
+    print("  - CMake 3.x+")
+    print("  - libusb-1.0")
+    print("  - Standard C compiler (gcc/clang)")
+    print("")
+    print("[*] References:")
+    print("  - Original checkm8: https://github.com/axi0mX/ipwndfu")
+    print("  - This rewrite: https://github.com/xfm00mm/ipwndfu_rewrite_c")
+
+    return 0
+
+
+def cmd_run(args):
+    """Execute checkm8_remote exploit."""
+    if not BINARY.exists():
+        print(f"[-] Binary not found: {BINARY}")
+        print("[*] Run: hackit-checkm8-c build")
+        return 1
+
+    print("[!] checkm8-c exploit execution:")
+    print("[!] Device must be in DFU mode before running this.")
+    print("")
+    print("[*] This will:")
+    print("    1. Detect device in DFU")
+    print("    2. Execute checkm8 BootROM exploit")
+    print("    3. Load AES payload (hardcoded)")
+    print("")
+    read_input = input("Continue? [ y / N ] : ").strip().lower()
+    if read_input != "y":
+        print("[*] Skipped.")
+        return 0
+
+    print(f"[*] Running {BINARY}")
+    subprocess.run([str(BINARY)])
+
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-checkm8-c", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="Verify build + dependencies").set_defaults(fn=cmd_check)
+    sub.add_parser("build", help="Compile from source").set_defaults(fn=cmd_build)
+    sub.add_parser("info", help="Print module information").set_defaults(fn=cmd_info)
+    sub.add_parser("run", help="Execute exploit (device in DFU)").set_defaults(fn=cmd_run)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

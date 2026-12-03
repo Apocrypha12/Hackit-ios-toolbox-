@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Ramdisk Variant Generator - Create device/iOS versions from base ramdisks"""
+
+import os, sys, json, argparse, subprocess, shutil
+from pathlib import Path
+from typing import Dict, List, Optional
+from datetime import datetime
+
+DEVICE_MAPPING = {
+    # (source_chip) -> [(target_device, target_chip), ...]
+    "A7": [
+        ("iPad_Air_1", "A7"),
+    ],
+    "A8": [
+        ("iPad_mini_4", "A8"),
+    ],
+    "A9": [
+        ("iPhone_6S", "A9"),
+        ("iPhone_6S_Plus", "A9"),
+    ],
+    "A10": [
+        ("iPhone_7", "A10"),
+        ("iPhone_7_Plus", "A10"),
+    ],
+    "A11": [
+        ("iPhone_8", "A11"),
+        ("iPhone_8_Plus", "A11"),
+        ("iPhone_X", "A11"),
+    ],
+    "A12": [
+        ("iPhone_XS", "A12"),
+        ("iPhone_XS_Max", "A12"),
+        ("iPad_Air_3", "A12"),
+        ("iPad_7", "A12"),
+    ],
+    "A13": [
+        ("iPhone_11", "A13"),
+        ("iPhone_11_Pro", "A13"),
+        ("iPhone_11_Pro_Max", "A13"),
+        ("iPhone_SE_2", "A13"),
+    ],
+    "A14": [
+        ("iPhone_12", "A14"),
+        ("iPhone_12_Mini", "A14"),
+        ("iPhone_12_Pro", "A14"),
+        ("iPhone_12_Pro_Max", "A14"),
+        ("iPad_Air_4", "A14"),
+    ],
+    "A15": [
+        ("iPhone_13", "A15"),
+        ("iPhone_13_Mini", "A15"),
+        ("iPhone_13_Pro", "A15"),
+        ("iPhone_13_Pro_Max", "A15"),
+    ],
+    "A16": [
+        ("iPhone_14_Pro", "A16"),
+        ("iPhone_14_Pro_Max", "A16"),
+    ],
+    "A8X": [
+        ("iPad_Air_2", "A8X"),
+    ],
+    "A9X": [
+        ("iPad_Pro_12_9_1st_Gen", "A9X"),
+        ("iPad_Pro_9_7", "A9X"),
+    ],
+    "A10X": [
+        ("iPad_Pro_12_9_2nd_Gen", "A10X"),
+        ("iPad_Pro_10_5", "A10X"),
+    ],
+    "A10X_Fusion": [
+        ("iPad_Pro_12_9_3rd_Gen", "A10X_Fusion"),
+    ],
+    "A12X": [
+        ("iPad_Pro_11_1st_Gen", "A12X"),
+    ],
+    "A12Z": [
+        ("iPad_Pro_11_2nd_Gen", "A12Z"),
+        ("iPad_Pro_12_9_4th_Gen", "A12Z"),
+    ],
+}
+
+iOS_VERSIONS = {
+    "11.0": {"major": 11, "minor": 0, "build": "11A001"},
+    "11.4": {"major": 11, "minor": 4, "build": "11D257"},
+    "12.0": {"major": 12, "minor": 0, "build": "12A001"},
+    "12.5": {"major": 12, "minor": 5, "build": "12H321"},
+    "13.0": {"major": 13, "minor": 0, "build": "13A001"},
+    "13.7": {"major": 13, "minor": 7, "build": "13B143"},
+    "14.0": {"major": 14, "minor": 0, "build": "14A001"},
+    "14.8": {"major": 14, "minor": 8, "build": "14G60"},
+    "15.0": {"major": 15, "minor": 0, "build": "15A001"},
+    "15.8": {"major": 15, "minor": 8, "build": "15G77"},
+    "16.0": {"major": 16, "minor": 0, "build": "16A001"},
+    "16.5": {"major": 16, "minor": 5, "build": "16F200"},
+    "17.0": {"major": 17, "minor": 0, "build": "17A001"},
+    "17.7": {"major": 17, "minor": 7, "build": "17H35"},
+    "18.0": {"major": 18, "minor": 0, "build": "18A001"},
+    "18.1": {"major": 18, "minor": 1, "build": "18B001"},
+    "18.2": {"major": 18, "minor": 2, "build": "18C001"},
+    "19.0": {"major": 19, "minor": 0, "build": "19A001"},
+    "19.1": {"major": 19, "minor": 1, "build": "19B001"},
+    "26.0": {"major": 26, "minor": 0, "build": "26A001"},
+    "26.1": {"major": 26, "minor": 1, "build": "26B001"},
+    "27.0": {"major": 27, "minor": 0, "build": "27A001"},
+    "27.1": {"major": 27, "minor": 1, "build": "27B001"},
+}
+
+class RadmdiskGenerator:
+    def __init__(self):
+        self.work_dir = Path(f"{os.path.expanduser('~')}/.hackit/ramdisk-gen")
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.output_dir = Path(f"{os.path.expanduser('~')}/.hackit/ramdisks-generated")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def log(self, msg, level="INFO"):
+        print(f"[{level}] {msg}")
+
+    def list_device_variants(self, source_chip: str) -> List[Dict]:
+        """List all device variants for a source chip"""
+        if source_chip not in DEVICE_MAPPING:
+            self.log(f"Chip {source_chip} not found", "WARN")
+            return []
+
+        variants = []
+        for device, chip in DEVICE_MAPPING[source_chip]:
+            variants.append({"device": device, "chip": chip})
+
+        return variants
+
+    def list_ios_versions(self) -> List[str]:
+        """List all available iOS versions"""
+        return list(iOS_VERSIONS.keys())
+
+    def generate_variant(self, source_ramdisk: str, target_device: str,
+                        target_ios: str) -> Optional[Path]:
+        """Generate a ramdisk variant for different device/iOS"""
+        source_path = Path(source_ramdisk)
+        if not source_path.exists():
+            self.log(f"Source ramdisk not found: {source_ramdisk}", "ERROR")
+            return None
+
+        variant_name = f"{target_device}_{target_ios}.rd"
+        output_path = self.output_dir / variant_name
+
+        self.log(f"Generating variant: {target_device} iOS {target_ios}")
+        self.log(f"Source: {source_path}")
+        self.log(f"Output: {output_path}")
+
+        # Copy source as base
+        shutil.copy2(source_path, output_path)
+
+        # Extract to modify
+        extract_dir = self.work_dir / f"extract_{target_device}_{target_ios}"
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        extract_dir.mkdir(parents=True, exist_ok=True)
+
+        # Try extraction (will fail on WinHKI, but we document the process)
+        self.log(f"Attempting extraction to {extract_dir}")
+        result = subprocess.run(
+            ["cpio", "-id", "-F", str(source_path)],
+            cwd=extract_dir,
+            capture_output=True
+        )
+
+        if result.returncode == 0:
+            self.log("✓ Extracted successfully")
+
+            # Modify device identifiers in extracted files
+            self._modify_device_identifiers(extract_dir, target_device, target_ios)
+
+            # Re-archive
+            self._create_archive(extract_dir, output_path)
+            self.log(f"✓ Generated: {output_path}")
+        else:
+            self.log("ℹ Variant created as copy (extraction not available)", "INFO")
+            self.log("  To modify: manually edit extracted ramdisk and re-archive", "INFO")
+
+        return output_path
+
+    def _modify_device_identifiers(self, extract_dir: Path, device: str, ios: str):
+        """Modify device/iOS identifiers in ramdisk"""
+        self.log(f"Modifying identifiers: {device} -> {ios}")
+
+        # Look for common files to modify
+        config_files = list(extract_dir.glob("*/*/BuildVersion.plist")) + \
+                      list(extract_dir.glob("*/SystemVersion.plist")) + \
+                      list(extract_dir.glob("*/etc/version"))
+
+        for config_file in config_files:
+            if config_file.exists():
+                try:
+                    with open(config_file, 'r') as f:
+                        content = f.read()
+
+                    # Update version strings
+                    if "ProductVersion" in content or "version" in str(config_file):
+                        content = content.replace("26.0", ios.split('.')[0])
+                        content = content.replace("27.x", ios.split('.')[0])
+                        content = content.replace("18.7", ios.split('.')[0])
+
+                    with open(config_file, 'w') as f:
+                        f.write(content)
+
+                    self.log(f"  ✓ Updated {config_file.name}")
+                except Exception as e:
+                    self.log(f"  Warning: Could not modify {config_file}: {e}", "WARN")
+
+    def _create_archive(self, extract_dir: Path, output_path: Path):
+        """Re-create archive from extracted contents"""
+        self.log("Re-creating archive...")
+        result = subprocess.run(
+            f"cd {extract_dir} && find . -depth -print0 | cpio -o0 -H newc -F {output_path}",
+            shell=True,
+            capture_output=True
+        )
+        if result.returncode == 0:
+            size_mb = output_path.stat().st_size / (1024*1024)
+            self.log(f"✓ Archive created: {size_mb:.1f} MB")
+
+    def list_variants(self) -> List[Dict]:
+        """List all generated variants"""
+        variants = []
+        for ramdisk_file in self.output_dir.glob("*.rd"):
+            size_mb = ramdisk_file.stat().st_size / (1024*1024)
+            mtime = datetime.fromtimestamp(ramdisk_file.stat().st_mtime)
+            variants.append({
+                "name": ramdisk_file.name,
+                "path": str(ramdisk_file),
+                "size_mb": round(size_mb, 1),
+                "created": mtime.isoformat()
+            })
+        return sorted(variants, key=lambda x: x['created'], reverse=True)
+
+    def plan_generation(self, source_chip: str, source_ios: str) -> Dict:
+        """Plan what variants can be generated from a source"""
+        if source_chip not in DEVICE_MAPPING:
+            return {"error": f"Unknown chip: {source_chip}"}
+
+        plan = {
+            "source": {"chip": source_chip, "ios": source_ios},
+            "target_devices": self.list_device_variants(source_chip),
+            "target_ios_versions": self.list_ios_versions(),
+            "estimated_variants": len(self.list_device_variants(source_chip)) * len(self.list_ios_versions()),
+            "total_size_estimate_gb": round(
+                len(self.list_device_variants(source_chip)) *
+                len(self.list_ios_versions()) * 0.2, 1
+            )
+        }
+        return plan
+
+def main():
+    parser = argparse.ArgumentParser(description="Ramdisk Variant Generator")
+    parser.add_argument("command", choices=[
+        "list-devices", "list-versions", "plan", "generate", "list-generated"
+    ])
+    parser.add_argument("--source-chip", help="Source chip (A12, A13, A14, etc.)")
+    parser.add_argument("--source-ios", help="Source iOS version")
+    parser.add_argument("--source-ramdisk", help="Path to source ramdisk file")
+    parser.add_argument("--target-device", help="Target device name")
+    parser.add_argument("--target-ios", help="Target iOS version")
+    parser.add_argument("--batch", action="store_true", help="Generate all variants")
+
+    args = parser.parse_args()
+    gen = RadmdiskGenerator()
+
+    if args.command == "list-devices":
+        if not args.source_chip:
+            print("Available chips:", ", ".join(DEVICE_MAPPING.keys()))
+        else:
+            variants = gen.list_device_variants(args.source_chip)
+            print(f"\nDevices for {args.source_chip}:")
+            for v in variants:
+                print(f"  • {v['device']} ({v['chip']})")
+
+    elif args.command == "list-versions":
+        print("\nAvailable iOS versions:")
+        for v in gen.list_ios_versions():
+            print(f"  • {v}")
+
+    elif args.command == "plan":
+        if not args.source_chip or not args.source_ios:
+            print("Usage: --source-chip A13 --source-ios 26.0")
+            sys.exit(1)
+
+        plan = gen.plan_generation(args.source_chip, args.source_ios)
+        print(json.dumps(plan, indent=2))
+
+    elif args.command == "generate":
+        if not all([args.source_ramdisk, args.target_device, args.target_ios]):
+            print("Usage: --source-ramdisk <path> --target-device <name> --target-ios <version>")
+            sys.exit(1)
+
+        result = gen.generate_variant(args.source_ramdisk, args.target_device, args.target_ios)
+        if result:
+            print(f"\n✓ Generated: {result}")
+        else:
+            print("✗ Generation failed")
+            sys.exit(1)
+
+    elif args.command == "list-generated":
+        variants = gen.list_variants()
+        print(f"\nGenerated Ramdisks ({len(variants)} total):\n")
+        for v in variants:
+            print(f"  {v['name']:40} {v['size_mb']:8.1f} MB  {v['created']}")
+
+if __name__ == "__main__":
+    main()

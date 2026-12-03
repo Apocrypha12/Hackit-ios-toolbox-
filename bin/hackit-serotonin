@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""
+hackit-serotonin -- Serotonin (semi-)jailbreak manager (SerotoninApp/Serotonin).
+
+Serotonin is a not/semi-jailbreak for iOS/iPadOS 16.0 - 16.6.1 that
+installs via TrollStore. It uses the kfd exploit + a CoreTrust bug
+found by AlfieCG, patches launchd via kwrite, and hooks SpringBoard
+to load tweaks.
+
+The Serotonin project explicitly recommends Dopamine for devices that
+Dopamine supports (A12-A16). Serotonin is the fallback for cases where
+Dopamine has issues, or for A11 devices on iOS 16 (where checkm8's
+palera1n is still preferred, but this is another option).
+
+Prerequisites (on the device):
+  1. TrollStore installed  (hackit-trollstore install-jailbroken)
+  2. RootHide Bootstrap    (https://github.com/RootHide/Bootstrap)
+  3. ElleKit               (install from Sileo after Bootstrap)
+
+Subcommands:
+  release-info      Show latest Serotonin release + assets
+  fetch             Download the latest Serotonin.tipa
+  check             Report if the connected device is in the iOS range
+  install           Push Serotonin.tipa to the device via TrollStore
+  bootstrap-info    Explain the RootHide Bootstrap prerequisite
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+from urllib.request import Request, urlopen, urlretrieve
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+SER_DIR      = TOOLKIT_ROOT / "serotonin"
+
+MIN_IOS = "16.0"
+MAX_IOS = "16.6.1"
+
+def latest_release():
+    req = Request("https://api.github.com/repos/SerotoninApp/Serotonin/releases/latest",
+                  headers={"User-Agent":"hackit-serotonin/1.0"})
+    with urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+def cmd_release_info(args):
+    r = latest_release()
+    print(f"Latest Serotonin: {r.get('tag_name')}")
+    print(f"Released:         {r.get('published_at','')}")
+    print(f"Description (first 500 chars):")
+    print(f"  {(r.get('body','') or '')[:500]}")
+    print(f"\nAssets:")
+    for a in r.get("assets", []):
+        print(f"  {a['name']:<25}  {a['size']//1024:>8}KB  {a['browser_download_url']}")
+
+def cmd_fetch(args):
+    SER_DIR.mkdir(exist_ok=True)
+    r = latest_release()
+    tag = r.get("tag_name","unknown")
+    asset = next((a for a in r.get("assets", []) if a["name"].endswith(".tipa")), None)
+    if not asset:
+        print("[-] No .tipa in latest release"); sys.exit(1)
+    out = SER_DIR / f"Serotonin-{tag}.tipa"
+    if out.exists() and out.stat().st_size == asset["size"]:
+        print(f"[+] Already downloaded: {out}")
+        return out
+    print(f"[*] Downloading {asset['name']} ({asset['size']//1024}KB)...")
+    urlretrieve(asset["browser_download_url"], str(out))
+    print(f"[+] {out}")
+    return out
+
+def ver_le(a, b):
+    def norm(s):
+        parts = [int(x) for x in s.split(".")]
+        while len(parts) < 3: parts.append(0)
+        return tuple(parts)
+    try: return norm(a) <= norm(b)
+    except Exception: return False
+
+def cmd_check(args):
+    r = subprocess.run(["ideviceinfo","-k","ProductType"],
+                       capture_output=True, text=True, timeout=5)
+    prod = r.stdout.strip() if r.returncode == 0 else ""
+    r = subprocess.run(["ideviceinfo","-k","ProductVersion"],
+                       capture_output=True, text=True, timeout=5)
+    ios = r.stdout.strip() if r.returncode == 0 else ""
+    if not prod:
+        print("[-] No device detected"); return
+    print(f"[*] Device: {prod}   iOS: {ios}")
+    if ver_le(MIN_IOS, ios) and ver_le(ios, MAX_IOS):
+        print(f"[+] iOS {ios} is in Serotonin's range ({MIN_IOS}..{MAX_IOS}).")
+        print(f"[+] Prerequisites (see: hackit-serotonin bootstrap-info):")
+        print(f"    - TrollStore installed:      hackit-trollstore install-jailbroken")
+        print(f"    - RootHide Bootstrap:        install .tipa via TrollStore")
+        print(f"    - ElleKit tweak:             install from Sileo")
+        print(f"[+] Then: sudo hackit-serotonin install")
+        if prod.startswith("iPhone11") or prod.startswith("iPhone12") or \
+           prod.startswith("iPhone13") or prod.startswith("iPhone14") or \
+           prod.startswith("iPhone15") or prod.startswith("iPad8") or \
+           prod.startswith("iPad13") or prod.startswith("iPad14"):
+            print(f"\n[!] Note: {prod} likely also supports Dopamine, which the")
+            print("    Serotonin devs recommend over this. Try Dopamine first:")
+            print("    hackit-dopamine check")
+    else:
+        print(f"[-] iOS {ios} is OUT of Serotonin's range ({MIN_IOS}..{MAX_IOS}).")
+        if not ver_le(MIN_IOS, ios):
+            print("    Your iOS is too old.")
+        else:
+            print(f"    Your iOS is too new -- kfd was patched after iOS {MAX_IOS}.")
+
+def cmd_install(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    tipa = cmd_fetch(None) if args.fetch_first else None
+    if not tipa:
+        SER_DIR.mkdir(exist_ok=True)
+        candidates = sorted(SER_DIR.glob("Serotonin-*.tipa"))
+        if not candidates:
+            print("[-] No .tipa in serotonin/. Run: hackit-serotonin fetch")
+            sys.exit(1)
+        tipa = candidates[-1]
+    print(f"[*] Using {tipa}")
+    subprocess.run(["pkill","-f","iproxy 2222"],
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for port, pwd in [("22","alpine"),("44","alpine")]:
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc = subprocess.run(["sshpass","-p",pwd,"ssh",
+            "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+            "-p","2222","root@localhost","true"], capture_output=True).returncode
+        if rc == 0:
+            print("[+] SSH ok; pushing via TrollStore helper...")
+            subprocess.run(["sshpass","-p",pwd,"scp",
+                "-o","StrictHostKeyChecking=no","-P","2222",
+                str(tipa), f"root@localhost:/tmp/{tipa.name}"])
+            subprocess.run(["sshpass","-p",pwd,"ssh",
+                "-o","StrictHostKeyChecking=no","-p","2222","root@localhost",
+                f"trollstorehelper install-ipa /tmp/{tipa.name}"])
+            proc.terminate()
+            print("[+] Installed. Open Serotonin, press 'Jelbrek'.")
+            return
+        proc.terminate()
+    print("[i] No SSH. If TrollStore is on the device, install via TrollStore's")
+    print(f"    'Install from URL' by putting the .tipa on a local web server:")
+    print(f"    cd {SER_DIR} && python3 -m http.server 8080")
+
+def cmd_bootstrap_info(args):
+    print("""
+Serotonin prerequisites -- install order matters:
+
+1. TrollStore
+   * hackit-trollstore install-jailbroken   (if device already jailbroken)
+   * OR trollhelperOTA on iOS 14-15.4.1 (no jailbreak needed)
+   * OR TrollInstallerX for iOS 15.5-16.6.1 (needs a browser exploit)
+
+2. RootHide Bootstrap
+   * https://github.com/RootHide/Bootstrap/releases
+   * Download the latest .tipa
+   * Install via TrollStore
+   * Open Bootstrap, tap "Bootstrap"
+   * This installs the rootless filesystem (/var/jb) that will host
+     Serotonin's tweak environment.
+
+3. ElleKit (tweak-loading substrate)
+   * After Bootstrap is running, open Sileo (comes with Bootstrap)
+   * Sources -> Add -> https://havoc.app
+   * Search "ElleKit" -> install
+
+4. Serotonin itself
+   * hackit-serotonin fetch
+   * hackit-serotonin install
+   * Open Serotonin, tap "Jelbrek"
+
+After each reboot: re-run Bootstrap (its persistence keeps it easy),
+then re-run Serotonin. Standard semi-jailbreak flow.
+""")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-serotonin")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("release-info").set_defaults(fn=cmd_release_info)
+    sub.add_parser("fetch").set_defaults(fn=cmd_fetch)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    p = sub.add_parser("install")
+    p.add_argument("--fetch-first", action="store_true", default=True)
+    p.set_defaults(fn=cmd_install)
+    sub.add_parser("bootstrap-info").set_defaults(fn=cmd_bootstrap_info)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

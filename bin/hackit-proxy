@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""
+hackit-proxy -- MITM your own device's traffic via mitmproxy.
+
+For traffic analysis, reverse engineering, testing app APIs on devices
+you own. The device's traffic gets routed through your Kali machine's
+mitmproxy instance, which can decrypt HTTPS after you install its
+root CA on the phone.
+
+Subcommands:
+  install-mitmproxy      pip install mitmproxy
+  start [--port 8080]    Launch mitmweb on your machine
+  gen-cert               Generate & show the mitmproxy CA cert
+  configure-device       Print the exact device-side steps
+  ssl-pin-bypass         Explain how to defeat certificate pinning
+                         (requires jailbreak + SSL Kill Switch tweak)
+  cert-install-jailbroken
+                         SCP the mitmproxy CA to a jailbroken device
+                         and install it in the system keychain
+  ipa-analyze <capture>  Parse an mitmproxy .flow file for API endpoints
+"""
+import argparse, os, shutil, subprocess, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def cmd_install(args):
+    if shutil.which("mitmproxy"):
+        print("[+] mitmproxy already installed."); return
+    subprocess.run(["python3","-m","pip","install","--break-system-packages",
+                    "mitmproxy"])
+
+def cmd_start(args):
+    if not shutil.which("mitmweb"):
+        print("[-] mitmproxy not installed. Run: hackit-proxy install-mitmproxy")
+        sys.exit(1)
+    print(f"[*] Starting mitmweb on port {args.port}...")
+    print(f"    Web UI:   http://127.0.0.1:8081")
+    print(f"    Proxy:    <your_ip>:{args.port}")
+    print(f"\n    Then run: hackit-proxy configure-device\n")
+    subprocess.run(["mitmweb","--listen-port",str(args.port),
+                    "--web-port","8081","--web-open-browser=false"])
+
+def cmd_gen_cert(args):
+    cert = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
+    if not cert.exists():
+        print("[!] Run 'hackit-proxy start' once first to generate the CA.")
+        sys.exit(1)
+    print(cert.read_text())
+    print(f"[+] Cert location: {cert}")
+
+def cmd_configure_device(args):
+    # Get local IP
+    rc, out, _ = subprocess.run(["hostname","-I"], capture_output=True,
+                                 text=True).returncode, "", ""
+    r = subprocess.run(["hostname","-I"], capture_output=True, text=True)
+    ip = r.stdout.strip().split()[0] if r.returncode==0 and r.stdout.strip() else "<YOUR_IP>"
+    print(f"""
+On the iOS device:
+
+1. Wi-Fi settings -> tap the (i) next to your connected network
+2. Scroll down to 'Configure Proxy' -> Manual
+3. Server: {ip}
+   Port:   8080
+4. Save.
+
+5. Install the mitmproxy CA on the device:
+     Open Safari on the device and visit:
+        http://mitm.it
+     Tap the Apple icon.
+     Settings -> General -> VPN & Device Management
+     Install the 'mitmproxy' profile.
+
+6. CRITICAL: Settings -> General -> About -> Certificate Trust Settings
+     Enable full trust for 'mitmproxy'.
+
+Now every HTTPS request from the phone shows up in the mitmweb UI
+at http://127.0.0.1:8081
+
+To bypass certificate pinning inside apps: hackit-proxy ssl-pin-bypass
+""")
+
+def cmd_pin_bypass(args):
+    print("""
+Defeating SSL/TLS certificate pinning
+======================================
+
+Certificate pinning is when an app hardcodes the expected server cert
+and refuses to trust the mitmproxy CA even after you've installed it.
+
+Bypass methods (choose one, all need jailbreak):
+
+  A. SSL Kill Switch 2 (nabla-c0d3)
+     * Cydia repo: https://julioverne.github.io/description.html
+     * Or install via TrollStore/Sileo from GitHub releases
+     * Enables globally in Settings -> SSL Kill Switch 2
+     * Works on iOS 10-15; iOS 16 needs SSL Kill Switch 3
+
+  B. Frida script (per-app, more surgical)
+     * pip install frida-tools
+     * frida -U -f com.target.app -l ssl_pinning_bypass.js
+     * Sample script: https://codeshare.frida.re/@pcipolloni/universal-android-ssl-pinning-bypass-with-frida/
+
+  C. On-device Objection (frida wrapper)
+     * pip install objection
+     * objection -g <bundle-id> explore
+     * ios sslpinning disable
+
+  D. Static IPA patching (works on non-jailbroken)
+     * Use bagbak to decrypt the IPA (see hackit-app decrypt)
+     * Patch out the pinning code with Ghidra/Hopper
+     * Re-sign with a dev cert or TrollStore
+
+None of these work universally -- some apps use pinning at
+multiple layers, some use their own TLS library. Method B (per-app
+Frida) is the most reliable.
+""")
+
+def cmd_cert_install_jb(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    cert = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
+    if not cert.exists():
+        print("[-] Run 'hackit-proxy start' once first."); sys.exit(1)
+    # SSH the cert to the device, add to system trust store
+    import time
+    subprocess.run(["pkill","-f","iproxy 2222"],
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for port, pwd in [("22","alpine"),("44","alpine")]:
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc = subprocess.run(["sshpass","-p",pwd,"ssh",
+            "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+            "-p","2222","root@localhost","true"], capture_output=True).returncode
+        if rc == 0:
+            print(f"[+] SSH open (port {port}). Pushing cert...")
+            subprocess.run(["sshpass","-p",pwd,"scp","-o","StrictHostKeyChecking=no",
+                "-P","2222", str(cert),
+                "root@localhost:/var/root/mitmproxy-ca-cert.pem"])
+            # Copy into system trust store
+            subprocess.run(["sshpass","-p",pwd,"ssh","-o","StrictHostKeyChecking=no",
+                "-p","2222","root@localhost",
+                "cp /var/root/mitmproxy-ca-cert.pem "
+                "/private/etc/ssl/certs/ && "
+                "security add-trusted-cert -d -k /var/root/mitmproxy-ca-cert.pem "
+                "2>/dev/null || echo 'system trust store not directly writable "
+                "-- profile install still required via Safari'"])
+            proc.terminate()
+            print("[!] Cert copied. May still require Safari-side install for full trust.")
+            return
+        proc.terminate()
+    print("[-] No SSH.")
+
+def cmd_analyze(args):
+    p = Path(args.capture)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    # mitmproxy .flow files are custom binary; use its own tool
+    print(f"[*] Loading {p} with mitmdump...")
+    subprocess.run(["mitmdump","-nr", str(p)])
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-proxy")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("install-mitmproxy").set_defaults(fn=cmd_install)
+    p = sub.add_parser("start")
+    p.add_argument("--port", type=int, default=8080); p.set_defaults(fn=cmd_start)
+    sub.add_parser("gen-cert").set_defaults(fn=cmd_gen_cert)
+    sub.add_parser("configure-device").set_defaults(fn=cmd_configure_device)
+    sub.add_parser("ssl-pin-bypass").set_defaults(fn=cmd_pin_bypass)
+    sub.add_parser("cert-install-jailbroken").set_defaults(fn=cmd_cert_install_jb)
+    p = sub.add_parser("ipa-analyze"); p.add_argument("capture")
+    p.set_defaults(fn=cmd_analyze)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

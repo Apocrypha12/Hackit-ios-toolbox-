@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""
+hackit-dopamine -- Dopamine jailbreak manager (opa334/Dopamine).
+
+Dopamine is a semi-untethered jailbreak for A12-A17 Pro devices, NOT
+checkm8-based — so it works on devices where our other tools don't
+(iPhone XS through iPhone 15 Pro, iPad Pro 2018-2022, etc). As of
+Dopamine 3.x (Aug 2026, per the upstream README), coverage is uneven
+across chips: A12/A13 get an extended range via the "momentarius"
+SPTM bypass (iOS 15.0-18.7.1, plus 26.0-26.0.1); A14-A17 Pro are
+capped at the older general arm64e ceiling (iOS 15.0-17.3.1) since
+they don't have a momentarius-class bypass yet. A18/A19 have NO
+public jailbreak anywhere as of this writing -- not a gap in this
+tool, there is genuinely nothing to point it at yet. See
+COMPATIBILITY below.
+
+Install path on iOS 15/16:
+  1. Install TrollStore first (hackit-trollstore install-jailbroken)
+  2. Push Dopamine.tipa to the device via TrollStore
+  3. Open Dopamine app; tap Jailbreak
+
+Subcommands:
+  fetch                 Download the latest Dopamine.tipa release
+  check                 Report if the connected device is Dopamine-compatible
+  install               Push the .tipa to the device via TrollStore
+                        (needs TrollStore already installed)
+  release-info          Show latest version + assets from GitHub
+  list-tweaks           Curated list of Dopamine-compatible tweak repos
+"""
+import argparse, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+from urllib.request import Request, urlopen, urlretrieve
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+DOP_DIR      = TOOLKIT_ROOT / "dopamine"
+
+# Compatibility table -- checked against opa334/Dopamine's README
+# (3.x branch) 2026-09-03: "iOS 15.0 - 17.3.1 (arm64e), iOS 15.0 -
+# 18.7.1, 26.0 - 26.0.1 (A12/A13) and iOS 15.0 - 18.7.1 (arm64)".
+# Not verified against physical hardware -- re-check
+# `hackit-dopamine release-info` / the upstream README before relying
+# on this for a device near a range boundary.
+#
+# Format: iPhone/iPad product-type -> list of (min_ios, max_ios)
+# ranges; a device is compatible if its iOS falls in ANY range.
+A12_A13_RANGES = [("15.0", "18.7.1"), ("26.0", "26.0.1")]
+ARM64E_GENERAL_RANGE = [("15.0", "17.3.1")]
+
+COMPATIBILITY = {
+    # A12 (iPhone XS/XR family) -- momentarius SPTM bypass extends this
+    "iPhone11": A12_A13_RANGES,
+    # A12X/A12Z (iPad Pro 2018/2020) -- grouped with A12/A13 per README
+    "iPad8":    A12_A13_RANGES,
+    # A13 (iPhone 11, SE 2) -- momentarius SPTM bypass extends this
+    "iPhone12": A12_A13_RANGES,
+    # A14 (iPhone 12, iPad Air 4, iPad 10) -- no momentarius yet
+    "iPhone13": ARM64E_GENERAL_RANGE,
+    "iPad13":   ARM64E_GENERAL_RANGE,
+    # A15 (iPhone 13, iPhone 14, SE 3, iPad Air 5, iPad mini 6)
+    "iPhone14": ARM64E_GENERAL_RANGE,
+    "iPad14":   ARM64E_GENERAL_RANGE,
+    # A16 (iPhone 14 Pro, iPhone 15)
+    "iPhone15": ARM64E_GENERAL_RANGE,
+    # A17 Pro (iPhone 15 Pro) -- confirmed included in the general arm64e
+    # range per multiple 2026-09 sources ("A14-A17 Pro, M1 & M2 ... iOS
+    # 15.0-17.3.1"); no momentarius-class extension for this chip either.
+    "iPhone16": ARM64E_GENERAL_RANGE,
+}
+
+def latest_release():
+    req = Request("https://api.github.com/repos/opa334/Dopamine/releases/latest",
+                  headers={"User-Agent":"hackit-dopamine/1.0"})
+    with urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+def cmd_release_info(args):
+    r = latest_release()
+    print(f"Latest Dopamine: {r.get('tag_name')}")
+    print(f"Released:        {r.get('published_at','')}")
+    print(f"Description (first 500 chars):")
+    print(f"  {(r.get('body','') or '')[:500]}")
+    print(f"\nAssets:")
+    for a in r.get("assets", []):
+        print(f"  {a['name']:<25}  {a['size']//1024:>8}KB  {a['browser_download_url']}")
+
+def cmd_fetch(args):
+    DOP_DIR.mkdir(exist_ok=True)
+    r = latest_release()
+    tag = r.get("tag_name","unknown")
+    asset = next((a for a in r.get("assets", []) if a["name"].endswith(".tipa")), None)
+    if not asset:
+        asset = next((a for a in r.get("assets", []) if a["name"].endswith(".ipa")), None)
+    if not asset:
+        print("[-] No .tipa/.ipa in latest release"); sys.exit(1)
+    out = DOP_DIR / f"Dopamine-{tag}.tipa"
+    if out.exists() and out.stat().st_size == asset["size"]:
+        print(f"[+] Already downloaded: {out}")
+        return out
+    print(f"[*] Downloading {asset['name']} ({asset['size']//1024}KB)...")
+    urlretrieve(asset["browser_download_url"], str(out))
+    print(f"[+] {out}")
+    return out
+
+def check_device():
+    r = subprocess.run(["ideviceinfo","-k","ProductType"],
+                       capture_output=True, text=True, timeout=5)
+    prod = r.stdout.strip() if r.returncode == 0 else ""
+    r = subprocess.run(["ideviceinfo","-k","ProductVersion"],
+                       capture_output=True, text=True, timeout=5)
+    ios = r.stdout.strip() if r.returncode == 0 else ""
+    return prod, ios
+
+def ver_le(a, b):
+    """a <= b as dotted-decimal iOS versions."""
+    def norm(s): return tuple(int(x) for x in s.split("."))
+    try: return norm(a) <= norm(b)
+    except Exception: return False
+
+def cmd_check(args):
+    prod, ios = check_device()
+    if not prod:
+        print("[-] No device detected in normal mode"); return
+    print(f"[*] Device: {prod}   iOS: {ios}")
+    fam = prod.split(",")[0]
+    if fam not in COMPATIBILITY:
+        print(f"[-] {fam} not in Dopamine compatibility table.")
+        print("    Dopamine supports A12-A17 Pro devices (iPhone XS through 15 Pro).")
+        print("    Your device is NOT compatible.")
+        return
+    ranges = COMPATIBILITY[fam]
+    match = next(((lo, hi) for lo, hi in ranges if ver_le(lo, ios) and ver_le(ios, hi)), None)
+    ranges_str = ", ".join(f"{lo}..{hi}" for lo, hi in ranges)
+    if match:
+        lo, hi = match
+        print(f"[+] COMPATIBLE. iOS {ios} is in Dopamine's supported range "
+              f"({lo} .. {hi}) for {fam}.")
+        print(f"[+] Next: sudo hackit-dopamine fetch")
+        print(f"[+] Then: sudo hackit-dopamine install")
+    else:
+        print(f"[-] iOS {ios} is OUT of Dopamine's supported range(s) for {fam} "
+              f"({ranges_str}).")
+        if not ver_le(ranges[0][0], ios):
+            print(f"    Your iOS is too old.")
+        else:
+            print(f"    Your iOS falls in a gap between supported ranges, or is "
+                  f"newer than the latest one -- check for a Dopamine update.")
+
+def cmd_install(args):
+    """Push Dopamine.tipa to device via TrollStore or ideviceinstaller."""
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    tipa = cmd_fetch(args) if args.fetch_first else None
+    if not tipa:
+        # Use most recent existing
+        DOP_DIR.mkdir(exist_ok=True)
+        candidates = sorted(DOP_DIR.glob("Dopamine-*.tipa"))
+        if not candidates:
+            print("[-] No Dopamine.tipa in dopamine/. Run: hackit-dopamine fetch")
+            sys.exit(1)
+        tipa = candidates[-1]
+    print(f"[*] Using {tipa}")
+    # Try via SSH+trollstorehelper (requires TrollStore already on device)
+    subprocess.run(["pkill","-f","iproxy 2222"],
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for port, pwd in [("22","alpine"),("44","alpine")]:
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc = subprocess.run(["sshpass","-p",pwd,"ssh",
+            "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+            "-p","2222","root@localhost","true"], capture_output=True).returncode
+        if rc == 0:
+            print("[+] SSH ok; pushing via TrollStore helper...")
+            subprocess.run(["sshpass","-p",pwd,"scp",
+                "-o","StrictHostKeyChecking=no","-P","2222",
+                str(tipa), f"root@localhost:/tmp/{tipa.name}"])
+            subprocess.run(["sshpass","-p",pwd,"ssh",
+                "-o","StrictHostKeyChecking=no","-p","2222","root@localhost",
+                f"trollstorehelper install-ipa /tmp/{tipa.name}"])
+            proc.terminate()
+            print("[+] Installed. Open Dopamine on the device and tap Jailbreak.")
+            return
+        proc.terminate()
+    # No SSH available; fall back to ideviceinstaller
+    print("[i] No SSH. Trying ideviceinstaller (needs signed .ipa on non-TS devices)...")
+    if shutil.which("ideviceinstaller"):
+        subprocess.run(["ideviceinstaller","-i", str(tipa)])
+    else:
+        print("[-] ideviceinstaller missing. Install TrollStore first:")
+        print("    hackit-trollstore install-jailbroken")
+        print("    Then re-run this.")
+
+def cmd_list_tweaks(args):
+    print("""
+Curated Dopamine-compatible tweak repos (add via Sileo/Zebra):
+
+  Havoc:       https://havoc.app
+  Chariz:      https://repo.chariz.com
+  Twickd:      https://repo.twickd.com
+  Dynastic:    https://repo.dynastic.co
+  BigBoss:     http://apt.thebigboss.org/repofiles/cydia/
+  ProcursusTeam iOS: https://apt.procurs.us
+  Zebra Default:    https://getzbra.com/repo/
+
+Notable Dopamine tweaks:
+  * TrollStorePersistenceHelper (persistent installs)
+  * Cephei / CepheiUI (settings frameworks)
+  * libRocketBootstrap (IPC)
+  * Choicy (per-tweak / per-app enable-disable)
+  * Filza File Manager
+  * NewTerm 3 (terminal on-device)
+  * Snowboard (theming)
+
+Dopamine uses rootless jailbreak layout, so tweaks must be built
+for rootless (some legacy tweaks will not work).
+""")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-dopamine")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("release-info").set_defaults(fn=cmd_release_info)
+    sub.add_parser("fetch").set_defaults(fn=cmd_fetch)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    p = sub.add_parser("install")
+    p.add_argument("--fetch-first", action="store_true", default=True,
+                   help="Also download the latest release first (default)")
+    p.set_defaults(fn=cmd_install)
+    sub.add_parser("list-tweaks").set_defaults(fn=cmd_list_tweaks)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

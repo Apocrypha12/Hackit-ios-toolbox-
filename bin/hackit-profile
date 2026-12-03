@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""
+hackit-profile -- Comprehensive iOS device profiler.
+
+Runs every read-only detection tool available (ideviceinfo, irecovery,
+ideviceactivation, ipwndfu, gaster), cross-references with our chip
+database, and produces:
+
+  * a Markdown report at ./reports/<serial>-<timestamp>.md
+  * a JSON dump at    ./reports/<serial>-<timestamp>.json
+  * the Albert-style activation-info plist at ./reports/<serial>-<timestamp>.plist
+
+This is a passive tool: it reads state, it does not exploit anything.
+Safe to run on any device.
+
+Usage:  hackit-profile [--no-write] [--json-only]
+"""
+
+from __future__ import annotations
+import argparse, datetime, json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+REPORTS_DIR = TOOLKIT_ROOT / "reports"
+
+# Device DB mirrors the one in hacktivation.sh's device_lookup().
+DEVICE_DB = {
+    # iPhones
+    "iPhone4,1":  ("iPhone 4S",           "A5",   True),
+    "iPhone5,1":  ("iPhone 5",            "A6",   True),
+    "iPhone5,2":  ("iPhone 5",            "A6",   True),
+    "iPhone5,3":  ("iPhone 5c",           "A6",   True),
+    "iPhone5,4":  ("iPhone 5c",           "A6",   True),
+    "iPhone6,1":  ("iPhone 5s",           "A7",   True),
+    "iPhone6,2":  ("iPhone 5s",           "A7",   True),
+    "iPhone7,1":  ("iPhone 6 Plus",       "A8",   True),
+    "iPhone7,2":  ("iPhone 6",            "A8",   True),
+    "iPhone8,1":  ("iPhone 6s",           "A9",   True),
+    "iPhone8,2":  ("iPhone 6s Plus",      "A9",   True),
+    "iPhone8,4":  ("iPhone SE (1st gen)", "A9",   True),
+    "iPhone9,1":  ("iPhone 7",            "A10",  True),
+    "iPhone9,3":  ("iPhone 7",            "A10",  True),
+    "iPhone9,2":  ("iPhone 7 Plus",       "A10",  True),
+    "iPhone9,4":  ("iPhone 7 Plus",       "A10",  True),
+    "iPhone10,1": ("iPhone 8",            "A11",  True),
+    "iPhone10,4": ("iPhone 8",            "A11",  True),
+    "iPhone10,2": ("iPhone 8 Plus",       "A11",  True),
+    "iPhone10,5": ("iPhone 8 Plus",       "A11",  True),
+    "iPhone10,3": ("iPhone X",            "A11",  True),
+    "iPhone10,6": ("iPhone X",            "A11",  True),
+    # A12+ (not checkm8-vulnerable)
+    "iPhone11,2": ("iPhone XS",           "A12",  False),
+    "iPhone11,4": ("iPhone XS Max",       "A12",  False),
+    "iPhone11,6": ("iPhone XS Max",       "A12",  False),
+    "iPhone11,8": ("iPhone XR",           "A12",  False),
+    "iPhone12,1": ("iPhone 11",           "A13",  False),
+    "iPhone12,3": ("iPhone 11 Pro",       "A13",  False),
+    "iPhone12,5": ("iPhone 11 Pro Max",   "A13",  False),
+    "iPhone12,8": ("iPhone SE (2nd gen)", "A13",  False),
+    "iPhone13,1": ("iPhone 12 mini",      "A14",  False),
+    "iPhone13,2": ("iPhone 12",           "A14",  False),
+    "iPhone13,3": ("iPhone 12 Pro",       "A14",  False),
+    "iPhone13,4": ("iPhone 12 Pro Max",   "A14",  False),
+    "iPhone14,2": ("iPhone 13 Pro",       "A15",  False),
+    "iPhone14,3": ("iPhone 13 Pro Max",   "A15",  False),
+    "iPhone14,4": ("iPhone 13 mini",      "A15",  False),
+    "iPhone14,5": ("iPhone 13",           "A15",  False),
+    "iPhone14,6": ("iPhone SE (3rd gen)", "A15",  False),
+    "iPhone14,7": ("iPhone 14",           "A15",  False),
+    "iPhone14,8": ("iPhone 14 Plus",      "A15",  False),
+    "iPhone15,2": ("iPhone 14 Pro",       "A16",  False),
+    "iPhone15,3": ("iPhone 14 Pro Max",   "A16",  False),
+    "iPhone15,4": ("iPhone 15",           "A16",  False),
+    "iPhone15,5": ("iPhone 15 Plus",      "A16",  False),
+    "iPhone16,1": ("iPhone 15 Pro",       "A17 Pro", False),
+    "iPhone16,2": ("iPhone 15 Pro Max",   "A17 Pro", False),
+    "iPhone17,1": ("iPhone 16 Pro",       "A18 Pro", False),
+    "iPhone17,2": ("iPhone 16 Pro Max",   "A18 Pro", False),
+    "iPhone17,3": ("iPhone 16",           "A18",     False),
+    "iPhone17,4": ("iPhone 16 Plus",      "A18",     False),
+    "iPhone17,5": ("iPhone 16e",          "A18",     False),
+    # iPads (checkm8 range)
+    "iPad2,5": ("iPad Mini",              "A5",   True),
+    "iPad2,6": ("iPad Mini",              "A5",   True),
+    "iPad2,7": ("iPad Mini",              "A5",   True),
+    "iPad3,1": ("iPad 3",                 "A5X",  True),
+    "iPad3,2": ("iPad 3",                 "A5X",  True),
+    "iPad3,3": ("iPad 3",                 "A5X",  True),
+    "iPad3,4": ("iPad 4",                 "A6X",  True),
+    "iPad3,5": ("iPad 4",                 "A6X",  True),
+    "iPad3,6": ("iPad 4",                 "A6X",  True),
+    "iPad4,1": ("iPad Air",               "A7",   True),
+    "iPad4,2": ("iPad Air",               "A7",   True),
+    "iPad4,3": ("iPad Air",               "A7",   True),
+    "iPad4,4": ("iPad Mini 2",            "A7",   True),
+    "iPad4,5": ("iPad Mini 2",            "A7",   True),
+    "iPad4,6": ("iPad Mini 2",            "A7",   True),
+    "iPad4,7": ("iPad Mini 3",            "A7",   True),
+    "iPad4,8": ("iPad Mini 3",            "A7",   True),
+    "iPad4,9": ("iPad Mini 3",            "A7",   True),
+    "iPad5,1": ("iPad Mini 4",            "A8",   True),
+    "iPad5,2": ("iPad Mini 4",            "A8",   True),
+    "iPad5,3": ("iPad Air 2",             "A8X",  True),
+    "iPad5,4": ("iPad Air 2",             "A8X",  True),
+    "iPad6,3": ("iPad Pro 9.7-inch",      "A9X",  True),
+    "iPad6,4": ("iPad Pro 9.7-inch",      "A9X",  True),
+    "iPad6,7": ("iPad Pro 12.9-inch (1st gen)", "A9X",  True),
+    "iPad6,8": ("iPad Pro 12.9-inch (1st gen)", "A9X",  True),
+    "iPad6,11": ("iPad 5th gen",          "A9",   True),
+    "iPad6,12": ("iPad 5th gen",          "A9",   True),
+    "iPad7,1": ("iPad Pro 12.9-inch (2nd gen)", "A10X", True),
+    "iPad7,2": ("iPad Pro 12.9-inch (2nd gen)", "A10X", True),
+    "iPad7,3": ("iPad Pro 10.5-inch",     "A10X", True),
+    "iPad7,4": ("iPad Pro 10.5-inch",     "A10X", True),
+    "iPad7,5": ("iPad 6th gen",           "A10",  True),
+    "iPad7,6": ("iPad 6th gen",           "A10",  True),
+    "iPad7,11": ("iPad 7th gen",          "A10",  True),
+    "iPad7,12": ("iPad 7th gen",          "A10",  True),
+    # iPods
+    "iPod5,1": ("iPod touch 5",           "A5",   True),
+    "iPod7,1": ("iPod touch 6",           "A8",   True),
+    "iPod9,1": ("iPod touch 7",           "A10",  True),
+}
+
+def sh(*args, timeout=10, input=None):
+    """Run a command, return (rc, stdout, stderr) with no exceptions."""
+    try:
+        r = subprocess.run(list(args), capture_output=True, text=True,
+                           timeout=timeout, input=input, check=False)
+        return r.returncode, r.stdout, r.stderr
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        return -1, "", str(e)
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+def detect_mode():
+    """Return one of: 'normal', 'recovery', 'dfu', 'none'."""
+    rc, _, _ = sh("ideviceinfo", timeout=3)
+    if rc == 0:
+        return "normal"
+    rc, out, _ = sh("irecovery", "-q", timeout=3)
+    if rc == 0:
+        m = re.search(r"^MODE:\s*(\w+)", out, re.M)
+        if m:
+            return m.group(1).lower()
+    return "none"
+
+def parse_ideviceinfo():
+    rc, out, _ = sh("ideviceinfo", timeout=10)
+    if rc != 0:
+        return {}
+    info = {}
+    for line in out.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            info[k.strip()] = v.strip()
+    return info
+
+def parse_irecovery():
+    rc, out, _ = sh("irecovery", "-q", timeout=5)
+    if rc != 0:
+        return {}
+    info = {}
+    for line in out.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            info[k.strip()] = v.strip()
+    return info
+
+def lookup_device(product_type):
+    return DEVICE_DB.get(product_type, ("Unknown", "?", None))
+
+def check_activation_state(mode, info):
+    if mode != "normal":
+        return {"state": "unknown", "reason": f"device in {mode} mode"}
+    st = info.get("ActivationState", "Unknown")
+    result = {"state": st}
+    # Try ideviceactivation for more detail
+    if have("ideviceactivation"):
+        rc, out, err = sh("ideviceactivation", "state", timeout=5)
+        if rc == 0:
+            result["ideviceactivation_state"] = out.strip()
+    return result
+
+def check_jailbreak_signs(mode, info):
+    """Non-invasive checks for jailbreak indicators."""
+    if mode != "normal":
+        return {"jailbroken": "unknown"}
+    signs = []
+    # ideviceinstaller list contains Cydia/Sileo/Zebra?
+    if have("ideviceinstaller"):
+        rc, out, _ = sh("ideviceinstaller", "-l", timeout=15)
+        if rc == 0:
+            low = out.lower()
+            for app in ("cydia", "sileo", "zebra", "installer", "checkra1n", "palera1n"):
+                if app in low:
+                    signs.append(f"installed_app:{app}")
+    return {"jailbroken": bool(signs), "signs": signs}
+
+def recommend_tools(chip, ios_version, is_checkm8):
+    recs = []
+    if not is_checkm8:
+        recs.append({
+            "priority": "info",
+            "text": f"Chip {chip} is NOT checkm8-vulnerable. "
+                    "No BootROM exploit is publicly available for this device."
+        })
+        return recs
+    major = None
+    if ios_version:
+        m = re.match(r"(\d+)", ios_version)
+        if m:
+            major = int(m.group(1))
+    if major is None:
+        recs.append({"priority": "check", "text": "iOS version unknown; check menu option 3."})
+        return recs
+    if major <= 14:
+        recs += [
+            {"priority": "primary",   "cmd": "sudo ./hacktivation.sh -> 3 -> checkra1n",
+             "text": "checkra1n is the maintained iOS 12-14 jailbreak for your chip."},
+            {"priority": "bypass",    "cmd": "sudo ./hacktivation.sh -> 4",
+             "text": "iCloud bypass via mobileactivationd patch."},
+        ]
+    elif 15 <= major <= 16:
+        recs += [
+            {"priority": "primary",   "cmd": "sudo ./hacktivation.sh -> 3 -> palera1n (rootless)",
+             "text": "palera1n rootless is the maintained iOS 15/16 jailbreak."},
+            {"priority": "bypass",    "cmd": "sudo ./hacktivation.sh -> 5",
+             "text": "iCloud bypass via SSHRD ramdisk (renames Setup.app)."},
+        ]
+    else:
+        recs.append({"priority": "info",
+                     "text": f"iOS {ios_version} is above the toolkit's primary target range (12-16). "
+                             "Try pymobiledevice3 (option 7-n) for iOS 17+ interaction."})
+    recs.append({"priority": "fallback", "cmd": "sudo ./hacktivation.sh -> 7 -> f -> 3",
+                 "text": "If primary jailbreak fails, raw gaster+Pongo isolates whether checkm8 itself works."})
+    recs.append({"priority": "verify",   "cmd": "sudo ./hacktivation.sh -> 7 -> z",
+                 "text": "Health check confirms all tools installed."})
+    return recs
+
+def build_activation_info(info, mode):
+    """Return the Albert-style activation-info dict, or None if not applicable."""
+    if mode != "normal":
+        return None
+    from uuid import uuid4
+    return {
+        "ActivationRandomness": str(uuid4()).upper(),
+        "ActivationState":      "Unactivated",
+        "BuildVersion":         info.get("BuildVersion", ""),
+        "DeviceClass":          info.get("DeviceClass", ""),
+        "ProductType":          info.get("ProductType", ""),
+        "ProductVersion":       info.get("ProductVersion", ""),
+        "SerialNumber":         info.get("SerialNumber", ""),
+        "UniqueDeviceID":       info.get("UniqueDeviceID", "").upper(),
+        "_note": "This is what your device would POST to albert.apple.com "
+                 "in the ActivationInfoXML field. Signature and cert chain "
+                 "not included -- those come from Apple's FairPlay stack.",
+    }
+
+def plist_from_dict(d):
+    """Emit an Apple XML plist string from a flat dict (strings only)."""
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+             '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+             '<plist version="1.0">', '<dict>']
+    for k, v in d.items():
+        lines.append(f"  <key>{k}</key>")
+        lines.append(f"  <string>{v}</string>")
+    lines += ['</dict>', '</plist>']
+    return "\n".join(lines)
+
+def render_markdown(profile):
+    ts = profile["captured_at"]
+    d = profile
+    md = [f"# Device Profile — {d['device']['common_name']}",
+          f"_Captured: {ts}_", ""]
+
+    md += ["## Device", "",
+           f"- **Product Type:** `{d['device']['product_type']}` ({d['device']['common_name']})",
+           f"- **Chip:** {d['device']['chip']}",
+           f"- **checkm8 vulnerable:** {d['device']['checkm8']}",
+           f"- **Mode:** {d['mode']}", ""]
+
+    if d["mode"] == "normal":
+        info = d["info"]
+        md += ["## OS", "",
+               f"- **iOS/iPadOS:** {info.get('ProductVersion','?')} (build {info.get('BuildVersion','?')})",
+               f"- **DeviceName:** {info.get('DeviceName','?')}",
+               f"- **SerialNumber:** {info.get('SerialNumber','?')}",
+               f"- **UDID:** {info.get('UniqueDeviceID','?')}",
+               f"- **RegionInfo:** {info.get('RegionInfo','?')}", ""]
+
+        md += ["## Activation", ""]
+        for k, v in d["activation"].items():
+            md += [f"- **{k}:** {v}"]
+        md += [""]
+
+        md += ["## Jailbreak indicators", ""]
+        jb = d["jailbreak"]
+        md += [f"- **Detected:** {jb.get('jailbroken')}"]
+        for s in jb.get("signs", []):
+            md += [f"  - {s}"]
+        md += [""]
+
+    elif d["mode"] in ("dfu", "recovery"):
+        rec = d["recovery_info"]
+        md += ["## Recovery/DFU info", ""]
+        for k, v in rec.items():
+            md += [f"- **{k}:** {v}"]
+        md += [""]
+
+    md += ["## Recommendations for this device", ""]
+    for r in d["recommendations"]:
+        pri = r.get("priority", "").upper()
+        cmd = r.get("cmd")
+        line = f"- **[{pri}]** {r['text']}"
+        md += [line]
+        if cmd:
+            md += [f"  - `{cmd}`"]
+    md += [""]
+
+    if d.get("activation_info_plist"):
+        md += ["## Albert activation-info (what your device would send)", ""]
+        md += ["This is the payload your device would POST to "
+               "`albert.apple.com/deviceservices/deviceActivation` inside the "
+               "`ActivationInfoXML` field. See "
+               "`research/albert_activation_server.md`.", "",
+               "```xml", plist_from_dict(d["activation_info_plist"]), "```", ""]
+
+    md += ["## Related research in this toolkit", "",
+           "- `research/checkm8_exploit.md` — the underlying BootROM bug",
+           "- `research/albert_activation_server.md` — activation protocol",
+           "- `research/activation_lock_apple_docs.md` — what's actually locked",
+           "- `research/firmware_keys.md` — firmware encryption",
+           ""]
+
+    return "\n".join(md)
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--no-write", action="store_true",
+                    help="Print report to stdout, don't save files.")
+    ap.add_argument("--json-only", "--json", action="store_true", dest="json_only",
+                    help="Emit only JSON to stdout.")
+    args = ap.parse_args()
+
+    mode = detect_mode()
+    profile = {
+        "captured_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "mode": mode,
+        "tools_present": {t: have(t) for t in
+                          ("ideviceinfo", "irecovery", "ideviceactivation",
+                           "ideviceinstaller", "iproxy", "sshpass",
+                           "pymobiledevice3", "checkra1n")},
+    }
+
+    if mode == "normal":
+        info = parse_ideviceinfo()
+        product = info.get("ProductType", "")
+    elif mode in ("dfu", "recovery"):
+        info = {}
+        rec = parse_irecovery()
+        profile["recovery_info"] = rec
+        product = rec.get("PRODUCT", "")
+    else:
+        info = {}
+        product = ""
+
+    common, chip, checkm8 = lookup_device(product) if product else ("None", "?", None)
+    profile["device"] = {
+        "product_type": product or "(no device)",
+        "common_name": common,
+        "chip": chip,
+        "checkm8": checkm8,
+    }
+    profile["info"] = info
+
+    profile["activation"] = check_activation_state(mode, info)
+    profile["jailbreak"]  = check_jailbreak_signs(mode, info)
+    profile["recommendations"] = recommend_tools(
+        chip, info.get("ProductVersion", ""), bool(checkm8))
+
+    ai = build_activation_info(info, mode)
+    if ai:
+        profile["activation_info_plist"] = ai
+
+    if args.json_only:
+        print(json.dumps(profile, indent=2))
+        return
+
+    md = render_markdown(profile)
+
+    if args.no_write:
+        print(md)
+        return
+
+    REPORTS_DIR.mkdir(exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    serial = info.get("SerialNumber") or profile.get("recovery_info", {}).get("SRNM", "unknown")
+    base = REPORTS_DIR / f"{serial}-{stamp}"
+    (base.with_suffix(".md")).write_text(md)
+    (base.with_suffix(".json")).write_text(json.dumps(profile, indent=2))
+    if ai:
+        (base.with_suffix(".plist")).write_text(plist_from_dict(ai))
+
+    print(f"[+] Wrote: {base.with_suffix('.md').relative_to(TOOLKIT_ROOT)}")
+    print(f"[+] Wrote: {base.with_suffix('.json').relative_to(TOOLKIT_ROOT)}")
+    if ai:
+        print(f"[+] Wrote: {base.with_suffix('.plist').relative_to(TOOLKIT_ROOT)}")
+    print()
+    print(f"[i] View: less {base.with_suffix('.md').relative_to(TOOLKIT_ROOT)}")
+
+if __name__ == "__main__":
+    main()

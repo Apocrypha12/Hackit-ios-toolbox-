@@ -1,0 +1,425 @@
+#!/bin/bash
+#
+# iOS Device Trust Automation
+# Establish and manage trust relationships with iOS devices
+#
+# Usage: hackit-device-trust [COMMAND] [OPTIONS]
+# Commands:
+#   pair              - Establish initial trust with device
+#   keygen            - Generate SSH key pair for device
+#   install-key       - Install public key on device
+#   verify            - Verify trust/SSH access
+#   batch             - Setup multiple devices
+#   revoke            - Revoke device trust
+#   list              - List trusted devices
+#   cleanup           - Remove SSH keys from device
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$TOOLKIT_DIR/lib/hackit-logging.sh" 2>/dev/null || {
+    log_info() { echo "[*] $*"; }
+    log_ok() { echo "[+] $*"; }
+    log_error() { echo "[-] $*"; }
+    log_warn() { echo "[!] $*"; }
+}
+
+# Configuration
+SSH_KEY_DIR="${HOME}/.ssh/hackit"
+TRUST_LOG="${HOME}/.hackit/trust.log"
+IOS_UNLOCK_TIMEOUT=30
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# ============================================================================
+# Logging & Utilities
+# ============================================================================
+
+log_trust() {
+    local device="$1"
+    local action="$2"
+    local status="$3"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Device: $device | Action: $action | Status: $status" >> "$TRUST_LOG"
+}
+
+setup_ssh_dir() {
+    mkdir -p "$SSH_KEY_DIR"
+    chmod 700 "$SSH_KEY_DIR"
+    mkdir -p "${HOME}/.hackit"
+    chmod 700 "${HOME}/.hackit"
+}
+
+get_connected_devices() {
+    idevice_id -l 2>/dev/null || echo ""
+}
+
+get_device_info() {
+    local udid="$1"
+    local device_name
+    local device_model
+    local ios_version
+
+    device_name=$(ideviceinfo -u "$udid" -k DeviceName 2>/dev/null || echo "Unknown")
+    device_model=$(ideviceinfo -u "$udid" -k ProductType 2>/dev/null || echo "Unknown")
+    ios_version=$(ideviceinfo -u "$udid" -k ProductVersion 2>/dev/null || echo "Unknown")
+
+    echo "$device_name|$device_model|$ios_version"
+}
+
+# ============================================================================
+# Trust Management
+# ============================================================================
+
+pair_device() {
+    local udid="$1"
+
+    log_info "Pairing device: $udid"
+    log_info "Make sure device is unlocked!"
+    log_info "You will see a 'Trust This Computer?' dialog on the device"
+    sleep 2
+
+    # Attempt pairing
+    if idevicepair -u "$udid" pair 2>/dev/null; then
+        log_ok "Device paired successfully"
+        log_trust "$udid" "pair" "success"
+        return 0
+    else
+        log_error "Pairing failed - ensure device is unlocked and connected"
+        log_trust "$udid" "pair" "failed"
+        return 1
+    fi
+}
+
+verify_trust() {
+    local udid="$1"
+
+    log_info "Verifying trust for: $udid"
+
+    # Try to get device info (requires trust)
+    if ideviceinfo -u "$udid" -k DeviceName &>/dev/null; then
+        log_ok "Trust verified"
+        log_trust "$udid" "verify" "success"
+        return 0
+    else
+        log_error "Device not trusted or not accessible"
+        log_trust "$udid" "verify" "failed"
+        return 1
+    fi
+}
+
+unpair_device() {
+    local udid="$1"
+
+    log_info "Removing trust for: $udid"
+
+    if idevicepair -u "$udid" unpair 2>/dev/null; then
+        log_ok "Device unpaired"
+        log_trust "$udid" "unpair" "success"
+        return 0
+    else
+        log_warn "Could not unpair device (might already be unpaired)"
+        return 1
+    fi
+}
+
+# ============================================================================
+# SSH Key Management
+# ============================================================================
+
+generate_ssh_key() {
+    local udid="$1"
+    local key_path="${SSH_KEY_DIR}/device_${udid:0:8}"
+
+    if [ -f "$key_path" ]; then
+        log_warn "SSH key already exists: $key_path"
+        return 0
+    fi
+
+    log_info "Generating SSH key pair for device..."
+    ssh-keygen -t ed25519 \
+        -f "$key_path" \
+        -N "" \
+        -C "hackit-$udid" \
+        -q
+
+    if [ $? -eq 0 ]; then
+        log_ok "SSH key generated: $key_path"
+        log_trust "$udid" "keygen" "success"
+        return 0
+    else
+        log_error "Failed to generate SSH key"
+        log_trust "$udid" "keygen" "failed"
+        return 1
+    fi
+}
+
+install_ssh_key() {
+    local udid="$1"
+    local key_path="${SSH_KEY_DIR}/device_${udid:0:8}.pub"
+
+    if [ ! -f "$key_path" ]; then
+        log_error "Public key not found: $key_path"
+        log_error "Run: hackit-device-trust keygen $udid"
+        return 1
+    fi
+
+    log_info "Installing SSH key on device..."
+
+    # Create .ssh directory on device
+    ssh -i "${key_path%.pub}" root@"$udid" \
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh" 2>/dev/null || {
+        log_warn "Could not create .ssh directory (might not have SSH access yet)"
+    }
+
+    # Copy public key
+    cat "$key_path" | \
+        ssh -i "${key_path%.pub}" root@"$udid" \
+        "cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" 2>/dev/null
+
+    if [ $? -eq 0 ]; then
+        log_ok "SSH key installed"
+        log_trust "$udid" "install_key" "success"
+        return 0
+    else
+        log_error "Failed to install SSH key"
+        log_error "Device may not be accessible yet (try ramdisk boot first)"
+        log_trust "$udid" "install_key" "failed"
+        return 1
+    fi
+}
+
+verify_ssh_access() {
+    local udid="$1"
+    local key_path="${SSH_KEY_DIR}/device_${udid:0:8}"
+
+    log_info "Verifying SSH access..."
+
+    if ssh -i "$key_path" -o ConnectTimeout=5 root@"$udid" \
+        "echo 'SSH Access OK'" &>/dev/null; then
+        log_ok "SSH access verified"
+        log_trust "$udid" "ssh_verify" "success"
+        return 0
+    else
+        log_error "SSH access failed"
+        log_warn "Ensure device is trusted and accessible"
+        log_trust "$udid" "ssh_verify" "failed"
+        return 1
+    fi
+}
+
+cleanup_ssh_keys() {
+    local udid="$1"
+    local key_path="${SSH_KEY_DIR}/device_${udid:0:8}.pub"
+
+    log_info "Removing SSH key from device..."
+
+    if [ -f "$key_path" ]; then
+        local fingerprint=$(ssh-keygen -lf "$key_path" | awk '{print $2}')
+
+        ssh root@"$udid" \
+            "grep -v '$fingerprint' ~/.ssh/authorized_keys > /tmp/ak.tmp && \
+             mv /tmp/ak.tmp ~/.ssh/authorized_keys && \
+             chmod 600 ~/.ssh/authorized_keys" 2>/dev/null
+
+        if [ $? -eq 0 ]; then
+            log_ok "SSH key removed from device"
+            log_trust "$udid" "cleanup" "success"
+            return 0
+        fi
+    fi
+
+    log_warn "Could not verify key removal"
+    return 1
+}
+
+# ============================================================================
+# Batch Operations
+# ============================================================================
+
+batch_setup() {
+    log_info "Setting up batch device trust..."
+
+    local devices=($(get_connected_devices))
+
+    if [ ${#devices[@]} -eq 0 ]; then
+        log_error "No devices found"
+        return 1
+    fi
+
+    log_ok "Found ${#devices[@]} device(s)"
+    echo ""
+
+    for udid in "${devices[@]}"; do
+        echo -e "${BOLD}${CYAN}Processing: $udid${NC}"
+        local device_info=$(get_device_info "$udid")
+        IFS='|' read -r name model ios <<< "$device_info"
+        echo "  Device: $name"
+        echo "  Model: $model"
+        echo "  iOS: $ios"
+        echo ""
+
+        # Pair
+        if ! pair_device "$udid"; then
+            log_warn "Skipping $udid - pairing failed"
+            continue
+        fi
+
+        sleep 1
+
+        # Verify trust
+        if ! verify_trust "$udid"; then
+            log_warn "Skipping $udid - trust verification failed"
+            continue
+        fi
+
+        sleep 1
+
+        # Generate key
+        if ! generate_ssh_key "$udid"; then
+            log_warn "Skipping $udid - key generation failed"
+            continue
+        fi
+
+        echo ""
+    done
+
+    log_ok "Batch setup complete"
+}
+
+list_trusted_devices() {
+    log_info "Listing trusted devices..."
+
+    local devices=($(get_connected_devices))
+
+    if [ ${#devices[@]} -eq 0 ]; then
+        log_warn "No trusted devices found"
+        return 0
+    fi
+
+    echo ""
+    echo -e "${BOLD}Trusted iOS Devices:${NC}"
+    echo "═════════════════════════════════════════════════"
+
+    for udid in "${devices[@]}"; do
+        local device_info=$(get_device_info "$udid")
+        IFS='|' read -r name model ios <<< "$device_info"
+
+        local key_path="${SSH_KEY_DIR}/device_${udid:0:8}"
+        local has_key="No"
+        [ -f "$key_path" ] && has_key="Yes"
+
+        echo ""
+        echo "Device Name: $name"
+        echo "Model: $model"
+        echo "iOS: $ios"
+        echo "UDID: ${udid:0:16}..."
+        echo "SSH Key: $has_key"
+    done
+
+    echo ""
+    echo "═════════════════════════════════════════════════"
+}
+
+# ============================================================================
+# Main
+# ============================================================================
+
+show_help() {
+    cat << EOF
+${BOLD}iOS Device Trust Manager${NC}
+
+${BOLD}Usage:${NC}
+  hackit-device-trust [COMMAND] [DEVICE_UDID]
+
+${BOLD}Commands:${NC}
+  pair <udid>         - Establish initial trust (interactive)
+  keygen <udid>       - Generate SSH key pair
+  install-key <udid>  - Install SSH key on device
+  verify <udid>       - Verify trust and SSH access
+  ssh-verify <udid>   - Test SSH connection
+  batch               - Auto-setup all connected devices
+  list                - List all trusted devices
+  revoke <udid>       - Remove device trust
+  cleanup <udid>      - Remove SSH keys from device
+  help                - Show this message
+
+${BOLD}Examples:${NC}
+  # Setup a single device
+  hackit-device-trust pair abc123def456
+  hackit-device-trust keygen abc123def456
+  hackit-device-trust verify abc123def456
+
+  # Batch setup all connected devices
+  hackit-device-trust batch
+
+  # List trusted devices
+  hackit-device-trust list
+
+${BOLD}Notes:${NC}
+  • Device must be connected via USB
+  • Device must be unlocked for trust dialog
+  • SSH keys stored in: $SSH_KEY_DIR
+  • Trust log: $TRUST_LOG
+
+EOF
+}
+
+main() {
+    setup_ssh_dir
+
+    local command="${1:-help}"
+    local udid="${2:-}"
+
+    case "$command" in
+        pair)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            pair_device "$udid"
+            ;;
+        keygen)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            generate_ssh_key "$udid"
+            ;;
+        install-key)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            install_ssh_key "$udid"
+            ;;
+        verify)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            verify_trust "$udid" && verify_ssh_access "$udid"
+            ;;
+        ssh-verify)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            verify_ssh_access "$udid"
+            ;;
+        batch)
+            batch_setup
+            ;;
+        list)
+            list_trusted_devices
+            ;;
+        revoke)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            unpair_device "$udid"
+            ;;
+        cleanup)
+            [ -z "$udid" ] && { log_error "Device UDID required"; exit 1; }
+            cleanup_ssh_keys "$udid"
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            log_error "Unknown command: $command"
+            show_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

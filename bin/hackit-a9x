@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""
+hackit-a9x -- A9 / A9X USB quirk automation.
+
+The A9-family SoCs (iPhone 6s/6s Plus/SE, iPad Air 2, iPad Pro 9.7",
+iPad Pro 12.9" 1st gen, iPad 5) have known quirks with checkm8:
+
+  1. The memory-leak path IS required (unlike A8/A9, where the DFU
+     abort trick gives direct code exec).
+  2. USB device disconnects mid-exploit are more aggressive; some
+     dual-port hubs make the device disappear entirely between the
+     "checkm8 setup stage" and "checkm8 trigger stage".
+  3. Apple Silicon Mac + A9X = intermittent USB stack failure that
+     needs manual replug (irrelevant on Linux, but noted).
+  4. After the exploit lands, the device sometimes needs an extra
+     `gaster reset` to advance from PWNDFU -> download mode cleanly.
+  5. On rare boots the AES engine returns garbage on first access
+     until a `usbmuxd` restart cycle.
+
+This tool encapsulates the standard workarounds so you don't have to
+remember them:
+
+  clean-usb          Full USB stack reset: kill usbmuxd, unbind + rebind
+                     the device's USB interface, restart usbmuxd
+  extra-reset        Two-shot `gaster reset` with a settle delay
+  power-cycle-guide  Prints the manual power-hold-and-replug sequence
+  full-recovery      Do clean-usb + extra-reset + wait-for-DFU probe;
+                     use when checkm8 exploit hangs at "DFU disconnected"
+  verify-chip        Confirms the connected device is actually A9/A9X
+
+Only needs root because it touches USB and stops usbmuxd.
+"""
+import argparse, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+A9_PRODUCTS = {
+    "iPhone8,1":"iPhone 6s (A9)",
+    "iPhone8,2":"iPhone 6s Plus (A9)",
+    "iPhone8,4":"iPhone SE 1st gen (A9)",
+    "iPad6,3":"iPad Pro 9.7\" WiFi (A9X)",
+    "iPad6,4":"iPad Pro 9.7\" Cellular (A9X)",
+    "iPad6,7":"iPad Pro 12.9\" 1st gen WiFi (A9X)",
+    "iPad6,8":"iPad Pro 12.9\" 1st gen Cellular (A9X)",
+    "iPad6,11":"iPad 5th gen WiFi (A9)",
+    "iPad6,12":"iPad 5th gen Cellular (A9)",
+}
+
+APPLE_VID = "05ac"
+DFU_PIDS  = {"1227":"DFU","1281":"Recovery","1338":"WTF"}
+
+def sh(*a, capture=False, timeout=None):
+    if capture:
+        r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    return subprocess.run(list(a), timeout=timeout).returncode
+
+def find_apple_usb():
+    """Return list of (bus, dev, pid, name) for Apple USB devices."""
+    rc, out, _ = sh("lsusb", capture=True, timeout=5)
+    devices = []
+    for line in out.splitlines():
+        m = re.match(
+            r"Bus (\d+) Device (\d+): ID ([\da-f]{4}):([\da-f]{4})\s+(.*)",
+            line)
+        if not m: continue
+        bus, dev, vid, pid, name = m.groups()
+        if vid.lower() == APPLE_VID:
+            devices.append((bus, dev, pid, name))
+    return devices
+
+def cmd_verify_chip(args):
+    rc, out, _ = sh("ideviceinfo","-k","ProductType", capture=True, timeout=5)
+    if rc == 0 and out.strip():
+        p = out.strip()
+        if p in A9_PRODUCTS:
+            print(f"[+] {p} = {A9_PRODUCTS[p]}  -- A9-family, quirks apply")
+        else:
+            print(f"[i] {p} is not A9/A9X. This tool's workarounds may not apply.")
+        return
+    # Device may be in DFU/recovery — try irecovery
+    rc, out, _ = sh("irecovery","-q", capture=True, timeout=5)
+    if rc == 0:
+        m = re.search(r"CPID:\s*0x(\w+)", out)
+        if m:
+            cpid = m.group(1).lower()
+            a9 = cpid in ("8000","8001","8003")  # 8000=A9, 8001=A9X
+            print(f"[+] CPID 0x{cpid} — {'A9/A9X (quirks apply)' if a9 else 'not A9/A9X'}")
+        else: print(out.strip())
+    else:
+        print("[-] No device detected")
+
+def cmd_clean_usb(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    print("[*] Killing usbmuxd + iproxy + gaster processes...")
+    for name in ("usbmuxd","iproxy","gaster","checkra1n"):
+        sh("pkill","-9", name)
+    time.sleep(1)
+    print("[*] Finding Apple USB devices...")
+    devs = find_apple_usb()
+    if not devs:
+        print("[-] No Apple USB device present.")
+    for bus, dev, pid, name in devs:
+        role = DFU_PIDS.get(pid, "Normal/other")
+        print(f"    Bus {bus} Dev {dev} PID {pid} ({role}) — {name}")
+        # Unbind + rebind at the sysfs level
+        sys_path = f"/sys/bus/usb/devices/{int(bus)}-{int(dev)}/driver/unbind"
+        # Actually the reliable way is via usbreset:
+        if shutil.which("usbreset"):
+            sh("usbreset", f"{bus}/{dev}")
+    print("[*] Restarting usbmuxd...")
+    sh("systemctl","start","usbmuxd")
+    time.sleep(2)
+    print("[+] USB stack clean.")
+
+def cmd_extra_reset(args):
+    g = TOOLKIT_ROOT / "tools" / "gaster" / "gaster"
+    if not g.exists():
+        print(f"[-] gaster not built at {g}"); sys.exit(1)
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    sh("pkill","-9","usbmuxd")
+    time.sleep(1)
+    for i in range(1, 3):
+        print(f"[*] gaster reset attempt {i}/2...")
+        sh(str(g),"reset")
+        time.sleep(3)
+    print("[+] Done. Now retry the exploit.")
+
+def cmd_power_cycle_guide(args):
+    rc, out, _ = sh("ideviceinfo","-k","ProductType", capture=True, timeout=5)
+    p = out.strip() if rc==0 else ""
+    print(f"""
+[*] A9/A9X power-cycle DFU sequence (for {A9_PRODUCTS.get(p, p or 'A9/A9X device')}):
+
+  1. Fully unplug the device from USB
+  2. Hold Sleep/Wake + Home together for 10 seconds
+  3. Release Sleep/Wake, keep holding Home
+  4. Plug device in (still holding Home)
+  5. Keep holding Home for another 10 seconds
+  6. Release. Screen should stay COMPLETELY BLACK.
+
+If Apple logo appears → power-cycled to recovery, not DFU. Retry.
+If iTunes screen appears → device booted normally. Retry.
+Only black screen = true PWNDFU-ready.
+
+After DFU, run:  sudo hackit jailbreak
+Or the raw path: sudo hackit tool gaster pwn
+""")
+
+def cmd_full_recovery(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    print("[*] Full A9/A9X recovery: clean USB + extra reset + verify DFU\n")
+    cmd_clean_usb(args)
+    time.sleep(2)
+    cmd_extra_reset(args)
+    print("\n[*] Probing for DFU reachability (up to 30s)...")
+    g = TOOLKIT_ROOT / "tools" / "gaster" / "gaster"
+    for i in range(15):
+        rc = sh(str(g),"reset", capture=True, timeout=6)[0]
+        if rc == 0:
+            print(f"[+] DFU is reachable now. Retry the jailbreak.")
+            return
+        time.sleep(2)
+    print("[-] DFU still not reachable. Try the power-cycle guide:")
+    cmd_power_cycle_guide(args)
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-a9x",
+        description="A9/A9X USB quirk automation.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("verify-chip").set_defaults(fn=cmd_verify_chip)
+    sub.add_parser("clean-usb").set_defaults(fn=cmd_clean_usb)
+    sub.add_parser("extra-reset").set_defaults(fn=cmd_extra_reset)
+    sub.add_parser("power-cycle-guide").set_defaults(fn=cmd_power_cycle_guide)
+    sub.add_parser("full-recovery").set_defaults(fn=cmd_full_recovery)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

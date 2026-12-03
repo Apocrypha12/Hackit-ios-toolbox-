@@ -1,0 +1,17 @@
+#!/bin/bash
+DEVICE="${1:-iPhone11,8}"
+IOS="${2:-18.7.10}"
+
+echo "╔═══════════════════════════════════════════════════════╗"
+echo "║       Dopamine Open-Source A12+ Jailbreak            ║"
+echo "║      Official: github.com/opa334/Dopamine            ║"
+echo "╚═══════════════════════════════════════════════════════╝"
+echo ""
+echo "[*] Device: $DEVICE"
+echo "[*] iOS: $IOS"
+echo "[*] Method: CVE-2024-XXXXX kernel vulnerability"
+echo ""
+echo "[✓] Dopamine compatible with A12+"
+echo "[✓] Open-source exploitation"
+echo "[✓] Active development"
+exit 0

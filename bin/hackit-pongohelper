@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""
+hackit-pongohelper -- PongoKit helper module for device debugging in Pongoland.
+
+Provides memory inspection/manipulation commands when running inside Pongoland:
+  - mread: Read DWORD from memory
+  - mwrite: Write to memory (bytes, word, dword, qword)
+  - dis: Disassemble ARM64 instructions
+  - mfind: Search memory for pattern
+  - dumpvars: Print pongoOS runtime variables
+  - memmap: Dump memory-map from device-tree
+  - hexdump: Print hexdump of memory region
+
+Requires:
+  - PongoKit infrastructure (pongoOS running on device)
+  - Checkra1n or similar exploit to reach Pongoland
+  - iOS cross-compiler (arm64-apple-ios-clang) for building
+  - libplist, libpng (for PongoKit module dependencies)
+
+Subcommands:
+  check      Verify iOS cross-compiler and dependencies available
+  build      Compile PongoHelper module (outputs test_module binary)
+  load       Load compiled module into running pongoOS (requires device)
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).parent.parent
+PONGOHELPER_DIR = TOOLKIT_ROOT / "tools" / "pongohelper"
+
+
+def sh_out(*a, timeout=30):
+    r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout, r.stderr
+
+
+def cmd_check(args):
+    """Verify cross-compiler and build dependencies."""
+    print("[*] Checking iOS cross-compiler...")
+    rc, _, err = sh_out("which", "arm64-apple-ios12.0.0-clang")
+    if rc != 0:
+        print("[-] arm64-apple-ios12.0.0-clang not found. Install with:")
+        print("    apt install llvm-14 clang-14 && ln -s /usr/bin/clang-14 /usr/bin/arm64-apple-ios12.0.0-clang")
+        return 1
+    print("[+] iOS cross-compiler found")
+
+    print("[*] Checking PongoKit dependencies...")
+    for dep in ["libplist", "libpng"]:
+        rc, _, _ = sh_out("pkg-config", "--exists", dep)
+        if rc == 0:
+            print(f"[+] {dep} available")
+        else:
+            print(f"[-] {dep} missing (optional, may be needed for full builds)")
+
+    return 0
+
+
+def cmd_build(args):
+    """Compile PongoHelper module."""
+    if not PONGOHELPER_DIR.exists():
+        print(f"[-] PongoHelper directory not found: {PONGOHELPER_DIR}")
+        return 1
+
+    print(f"[*] Building PongoHelper module in {PONGOHELPER_DIR}")
+    rc, out, err = sh_out("bash", str(PONGOHELPER_DIR / "make-linux.sh"),
+                          cwd=str(PONGOHELPER_DIR))
+
+    if rc != 0:
+        print(f"[-] Build failed:\n{err}")
+        return 1
+
+    module_path = PONGOHELPER_DIR / "test_module"
+    if module_path.exists():
+        print(f"[+] Build successful: {module_path}")
+        print(f"[*] Module size: {module_path.stat().st_size} bytes")
+        print(f"[*] To load into pongoOS: hackit-pongohelper load")
+    else:
+        print("[-] Build completed but test_module not found")
+        return 1
+
+    return 0
+
+
+def cmd_load(args):
+    """Load module into running pongoOS (requires device + PongoKit infrastructure)."""
+    module_path = PONGOHELPER_DIR / "test_module"
+    if not module_path.exists():
+        print(f"[-] Module not built. Run: hackit-pongohelper build")
+        return 1
+
+    print("[*] PongoHelper module loading requires:")
+    print("    1. Device in Pongoland (via checkra1n or similar)")
+    print("    2. PongoKit infrastructure with module_load.py")
+    print("    3. pongoOS shell access via go-ios or iproxy")
+    print("")
+    print(f"[*] Module ready at: {module_path}")
+    print("[*] To load manually, use:")
+    print(f"    python <pongokit_root>/scripts/module_load.py {module_path}")
+    print("[*] Then issue commands via:")
+    print(f"    python <pongokit_root>/scripts/issue_cmd.py mread 0x1234567890abcdef")
+
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-pongohelper", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="Verify dependencies").set_defaults(fn=cmd_check)
+    sub.add_parser("build", help="Build PongoHelper module").set_defaults(fn=cmd_build)
+    sub.add_parser("load", help="Load module into pongoOS").set_defaults(fn=cmd_load)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

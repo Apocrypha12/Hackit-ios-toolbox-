@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""
+hackit-app -- iOS app reverse-engineering helpers.
+
+Subcommands:
+  list                   List installed apps on connected/jailbroken device
+  entitlements <path>    Dump entitlements from a Mach-O binary
+  info-plist <ipa|app>   Extract Info.plist from an IPA or .app bundle
+  classdump <binary>     Extract Objective-C classes (needs class-dump tool)
+  decrypt <bundle>       Decrypt an app via frida-ios-dump / bagbak
+                         (needs jailbreak + iproxy tunnel)
+  ipsw-unpack <ipsw>     Unpack IPSW: kernelcache, iBoot, ramdisk, dyld cache
+  codesign-check <bin>   Validate the code signature on a Mach-O
+
+Usage:
+  hackit-app <subcommand> [args]
+"""
+import argparse, os, plistlib, re, shutil, subprocess, sys, zipfile
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def sh(*a, capture=False, timeout=None):
+    if capture:
+        r = subprocess.run(list(a), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    return subprocess.run(list(a), timeout=timeout).returncode
+
+def cmd_list(args):
+    if shutil.which("ideviceinstaller"):
+        sh("ideviceinstaller", "-l")
+    else:
+        print("[-] ideviceinstaller not installed"); sys.exit(1)
+
+def cmd_entitlements(args):
+    p = Path(args.path)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    # ldid extracts entitlements from Mach-O
+    if shutil.which("ldid"):
+        sh("ldid", "-e", str(p))
+    elif shutil.which("codesign"):
+        # macOS only
+        sh("codesign", "-d", "--entitlements", ":-", str(p))
+    else:
+        # Fall back: raw scan for entitlement plist inside binary
+        data = p.read_bytes()
+        m = re.search(rb'<\?xml.*?</plist>', data, re.S)
+        if m:
+            sys.stdout.write(m.group().decode("utf-8","ignore"))
+        else:
+            print("[-] No entitlements plist found in binary and no ldid/codesign available")
+
+def cmd_info_plist(args):
+    p = Path(args.path)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    if p.suffix.lower() == ".ipa" or (p.is_file() and zipfile.is_zipfile(p)):
+        with zipfile.ZipFile(p) as z:
+            info_paths = [n for n in z.namelist()
+                          if n.endswith("/Info.plist") and "/Payload/" in n]
+            if not info_paths: print("[-] No Info.plist in IPA"); sys.exit(1)
+            with z.open(info_paths[0]) as f: d = plistlib.load(f)
+    else:
+        info = p / "Info.plist" if p.is_dir() else p
+        if not info.exists(): print(f"[-] {info} not found"); sys.exit(1)
+        with info.open("rb") as f: d = plistlib.load(f)
+    for k, v in d.items():
+        if isinstance(v, (bytes, bytearray)):
+            v = f"<{len(v)} bytes>"
+        print(f"{k:<40} {v}")
+
+def cmd_classdump(args):
+    if not shutil.which("class-dump"):
+        print("[!] class-dump not installed.")
+        print("    On Kali: sudo apt install class-dump  (may not be packaged)")
+        print("    Or build from https://github.com/nygard/class-dump")
+        sys.exit(1)
+    sh("class-dump", args.binary)
+
+def cmd_decrypt(args):
+    print("[*] App decryption requires jailbreak + one of:")
+    print("      * frida-ios-dump   (pip install frida-tools; use fouladshadi/frida-ios-dump)")
+    print("      * bagbak           (npm install -g bagbak)")
+    print("      * flexdecrypt      (older, still works)")
+    print()
+    if shutil.which("bagbak"):
+        print("[*] Running bagbak...")
+        sh("bagbak", args.bundle)
+    elif shutil.which("frida"):
+        print("[*] frida is available. Run frida-ios-dump manually:")
+        print("    git clone https://github.com/AloneMonkey/frida-ios-dump")
+        print(f"    cd frida-ios-dump && python3 dump.py {args.bundle}")
+    else:
+        print("[-] Neither bagbak nor frida installed. Install one first.")
+        sys.exit(1)
+
+def cmd_ipsw_unpack(args):
+    ipsw = Path(args.ipsw)
+    if not ipsw.exists(): print(f"[-] {ipsw} not found"); sys.exit(1)
+    out = TOOLKIT_ROOT / "ipsw_unpack" / ipsw.stem
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"[*] Unpacking {ipsw} -> {out}")
+    with zipfile.ZipFile(ipsw) as z:
+        z.extractall(str(out))
+    print(f"[+] Extracted. Key files:")
+    for f in sorted(out.rglob("*")):
+        if not f.is_file(): continue
+        name = f.name.lower()
+        if any(k in name for k in ("kernelcache","iboot","ibec","ibss",
+                                    "sep-firmware","devicetree","ramdisk")):
+            print(f"    {f.relative_to(out)}  ({f.stat().st_size} bytes)")
+    print("\nTo decrypt IMG4 components on your A9X iPad, use gaster:")
+    print("    hackit tool gaster decrypt <src.img4> <dst> <kbag>")
+
+def cmd_sideload(args):
+    """Sideload an IPA. On jailbroken devices: AppSync-style; unsigned OK.
+    On stock devices: needs a valid signature via ideviceinstaller."""
+    p = Path(args.ipa)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    if args.jailbroken:
+        # Push to jailbroken device via SSH, use appinst on-device tool
+        import time
+        subprocess.run(["pkill","-f","iproxy 2222"],
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for port, pwd in [("22","alpine"),("44","alpine")]:
+            proc = subprocess.Popen(["iproxy","2222",port],
+                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            time.sleep(2)
+            rc = subprocess.run(["sshpass","-p",pwd,"ssh",
+                "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+                "-p","2222","root@localhost","true"], capture_output=True).returncode
+            if rc == 0:
+                print(f"[+] SSH ok. Pushing {p.name}...")
+                subprocess.run(["sshpass","-p",pwd,"scp",
+                    "-o","StrictHostKeyChecking=no","-P","2222",
+                    str(p), f"root@localhost:/tmp/{p.name}"])
+                # Try appinst (need AppSync) or ideviceinstaller
+                subprocess.run(["sshpass","-p",pwd,"ssh",
+                    "-o","StrictHostKeyChecking=no","-p","2222","root@localhost",
+                    f"appinst /tmp/{p.name} 2>/dev/null || "
+                    f"ideviceinstaller -i /tmp/{p.name} 2>/dev/null || "
+                    f"trollstorehelper install-ipa /tmp/{p.name}"])
+                proc.terminate(); return
+            proc.terminate()
+        print("[-] No SSH"); sys.exit(1)
+    else:
+        if not shutil.which("ideviceinstaller"):
+            print("[-] ideviceinstaller not installed"); sys.exit(1)
+        sh("ideviceinstaller","-i", str(p))
+
+def cmd_codesign_check(args):
+    p = Path(args.binary)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    if shutil.which("ldid"):
+        sh("ldid", "-h", str(p))
+    if shutil.which("jtool2"):
+        sh("jtool2", "--sig", str(p))
+    if shutil.which("codesign"):
+        sh("codesign", "-dv", "--verbose=4", str(p))
+    # Simple integrity check: look for LC_CODE_SIGNATURE load command
+    data = p.read_bytes()[:64]
+    if data[:4] not in (b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xce",
+                        b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+                        b"\xce\xfa\xed\xfe"):
+        print("[!] File doesn't look like a Mach-O binary")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-app")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    p = sub.add_parser("entitlements"); p.add_argument("path"); p.set_defaults(fn=cmd_entitlements)
+    p = sub.add_parser("info-plist"); p.add_argument("path"); p.set_defaults(fn=cmd_info_plist)
+    p = sub.add_parser("classdump"); p.add_argument("binary"); p.set_defaults(fn=cmd_classdump)
+    p = sub.add_parser("decrypt"); p.add_argument("bundle"); p.set_defaults(fn=cmd_decrypt)
+    p = sub.add_parser("ipsw-unpack"); p.add_argument("ipsw"); p.set_defaults(fn=cmd_ipsw_unpack)
+    p = sub.add_parser("sideload"); p.add_argument("ipa")
+    p.add_argument("--jailbroken", action="store_true",
+                   help="Use SSH+appinst/trollstore path on jailbroken device")
+    p.set_defaults(fn=cmd_sideload)
+    p = sub.add_parser("codesign-check"); p.add_argument("binary"); p.set_defaults(fn=cmd_codesign_check)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

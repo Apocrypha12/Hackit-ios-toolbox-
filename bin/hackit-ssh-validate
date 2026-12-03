@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""
+SSH Validation & Testing Framework
+Comprehensive testing of device connectivity, authentication, and command execution
+Real-world validation for iOS device access
+"""
+
+import os
+import sys
+import json
+import subprocess
+import time
+import argparse
+import threading
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+from dataclasses import dataclass
+from enum import Enum
+
+class ConnectionMode(Enum):
+    """SSH connection modes"""
+    DIRECT = "direct"        # localhost:22
+    USB = "usb"              # USB SSH tunnel
+    WIFI = "wifi"            # WiFi SSH
+    RECOVERY = "recovery"    # Recovery mode SSH
+    TUNNEL = "tunnel"        # SSH tunnel
+
+class AuthMethod(Enum):
+    """SSH authentication methods"""
+    PASSWORD = "password"
+    PUBKEY = "pubkey"
+    KEYFILE = "keyfile"
+    KEYCHAIN = "keychain"
+
+@dataclass
+class SSHTest:
+    """Single SSH test result"""
+    name: str
+    mode: ConnectionMode
+    auth: AuthMethod
+    success: bool
+    duration_ms: float
+    error: Optional[str] = None
+    output: Optional[str] = None
+
+class SSHValidator:
+    """Real SSH validation and testing"""
+
+    def __init__(self, device: str = "root@localhost", cache_dir: Optional[str] = None):
+        self.device = device
+        self.host, self.port = self._parse_device(device)
+        self.cache_dir = Path(cache_dir or f"{os.path.expanduser('~')}/.hackit/ssh-validate")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file = self.cache_dir / "validation.log"
+        self.results = []
+
+    def _parse_device(self, device_str: str) -> Tuple[str, int]:
+        """Parse device string to host and port"""
+        if '@' in device_str:
+            parts = device_str.split('@')
+            host = parts[1] if len(parts) > 1 else device_str
+        else:
+            host = device_str
+
+        port = 22
+        if ':' in host:
+            host, port_str = host.split(':')
+            try:
+                port = int(port_str)
+            except ValueError:
+                pass
+
+        return host, port
+
+    def log(self, msg: str, level: str = "INFO"):
+        """Log message"""
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        log_msg = f"[{timestamp}] [{level}] {msg}"
+        print(log_msg)
+        with open(self.log_file, 'a') as f:
+            f.write(log_msg + "\n")
+
+    # ========================================================================
+    # Connectivity Tests
+    # ========================================================================
+
+    def test_connectivity(self) -> SSHTest:
+        """Test basic network connectivity"""
+        self.log("Testing network connectivity...")
+
+        start = time.time()
+        try:
+            result = subprocess.run(
+                ["ping", "-c", "1", self.host],
+                capture_output=True,
+                timeout=5
+            )
+            duration = (time.time() - start) * 1000
+
+            success = result.returncode == 0
+            return SSHTest(
+                name="Network Connectivity",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.KEYFILE,
+                success=success,
+                duration_ms=duration,
+                error=None if success else "Host unreachable"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Network Connectivity",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.KEYFILE,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_ssh_port_open(self) -> SSHTest:
+        """Test if SSH port is open"""
+        self.log(f"Testing SSH port {self.port} connectivity...")
+
+        start = time.time()
+        try:
+            result = subprocess.run(
+                ["timeout", "5", "bash", "-c", f"cat < /dev/null > /dev/tcp/{self.host}/{self.port}"],
+                capture_output=True
+            )
+            duration = (time.time() - start) * 1000
+
+            success = result.returncode == 0
+            return SSHTest(
+                name=f"SSH Port Open (:{self.port})",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.KEYFILE,
+                success=success,
+                duration_ms=duration,
+                error=None if success else "Port not responding"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name=f"SSH Port Open (:{self.port})",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.KEYFILE,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_ssh_banner(self) -> SSHTest:
+        """Get SSH server banner"""
+        self.log("Fetching SSH server banner...")
+
+        start = time.time()
+        try:
+            result = subprocess.run(
+                ["ssh", "-v", f"{self.device}", "echo"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            duration = (time.time() - start) * 1000
+
+            banner = None
+            if "OpenSSH" in result.stderr:
+                # Extract OpenSSH version
+                for line in result.stderr.split('\n'):
+                    if "OpenSSH" in line:
+                        banner = line.split('|')[0].strip()
+                        break
+
+            success = result.returncode == 0 or banner is not None
+            return SSHTest(
+                name="SSH Server Banner",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=success,
+                duration_ms=duration,
+                output=banner,
+                error=None if success else "Could not get banner"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="SSH Server Banner",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    # ========================================================================
+    # Authentication Tests
+    # ========================================================================
+
+    def test_pubkey_auth(self, keyfile: Optional[str] = None) -> SSHTest:
+        """Test public key authentication"""
+        self.log("Testing public key authentication...")
+
+        if keyfile is None:
+            keyfile = f"{os.path.expanduser('~')}/.hackit/ssh/keys/id_rsa"
+
+        if not Path(keyfile).exists():
+            self.log(f"SSH key not found: {keyfile}", "WARN")
+            return SSHTest(
+                name="Public Key Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=0,
+                error=f"Key not found: {keyfile}"
+            )
+
+        start = time.time()
+        try:
+            result = subprocess.run(
+                ["ssh", "-i", keyfile, "-o", "PasswordAuthentication=no",
+                 f"{self.device}", "echo 'authenticated'"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            duration = (time.time() - start) * 1000
+
+            success = result.returncode == 0 and "authenticated" in result.stdout
+            return SSHTest(
+                name="Public Key Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=success,
+                duration_ms=duration,
+                error=None if success else result.stderr.strip()
+            )
+        except subprocess.TimeoutExpired:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Public Key Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error="Authentication timeout"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Public Key Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_password_auth(self, password: str = "alpine") -> SSHTest:
+        """Test password authentication"""
+        self.log("Testing password authentication...")
+
+        start = time.time()
+        try:
+            # Use sshpass for password auth (if available)
+            result = subprocess.run(
+                ["sshpass", "-p", password, "ssh",
+                 "-o", "StrictHostKeyChecking=no",
+                 f"{self.device}", "echo 'authenticated'"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            duration = (time.time() - start) * 1000
+
+            success = result.returncode == 0 and "authenticated" in result.stdout
+            return SSHTest(
+                name="Password Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PASSWORD,
+                success=success,
+                duration_ms=duration,
+                error=None if success else "Authentication failed"
+            )
+        except FileNotFoundError:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Password Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PASSWORD,
+                success=False,
+                duration_ms=duration,
+                error="sshpass not installed"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Password Authentication",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PASSWORD,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    # ========================================================================
+    # Command Execution Tests
+    # ========================================================================
+
+    def test_command_execution(self, keyfile: Optional[str] = None) -> SSHTest:
+        """Test remote command execution"""
+        self.log("Testing command execution...")
+
+        if keyfile is None:
+            keyfile = f"{os.path.expanduser('~')}/.hackit/ssh/keys/id_rsa"
+
+        start = time.time()
+        try:
+            result = subprocess.run(
+                ["ssh", "-i", keyfile, f"{self.device}", "uname -a"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            duration = (time.time() - start) * 1000
+
+            success = result.returncode == 0
+            output = result.stdout.strip() if success else None
+
+            return SSHTest(
+                name="Command Execution",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=success,
+                duration_ms=duration,
+                output=output,
+                error=None if success else result.stderr.strip()
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Command Execution",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    def test_privileged_execution(self, keyfile: Optional[str] = None) -> SSHTest:
+        """Test privileged command execution"""
+        self.log("Testing privileged command execution...")
+
+        if keyfile is None:
+            keyfile = f"{os.path.expanduser('~')}/.hackit/ssh/keys/id_rsa"
+
+        start = time.time()
+        try:
+            result = subprocess.run(
+                ["ssh", "-i", keyfile, f"{self.device}", "id"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            duration = (time.time() - start) * 1000
+
+            success = result.returncode == 0 and "uid=0" in result.stdout
+            output = result.stdout.strip() if success else None
+
+            return SSHTest(
+                name="Privileged Execution (root access)",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=success,
+                duration_ms=duration,
+                output=output,
+                error=None if success else "Not running as root"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="Privileged Execution (root access)",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    # ========================================================================
+    # File Transfer Tests
+    # ========================================================================
+
+    def test_file_transfer(self, keyfile: Optional[str] = None) -> SSHTest:
+        """Test SCP file transfer"""
+        self.log("Testing file transfer (SCP)...")
+
+        if keyfile is None:
+            keyfile = f"{os.path.expanduser('~')}/.hackit/ssh/keys/id_rsa"
+
+        # Create test file
+        test_file = self.cache_dir / "test_transfer.txt"
+        test_file.write_text("test data\n")
+
+        start = time.time()
+        try:
+            # Copy to device
+            result = subprocess.run(
+                ["scp", "-i", keyfile, str(test_file), f"{self.device}:/tmp/"],
+                capture_output=True,
+                timeout=30
+            )
+
+            success = result.returncode == 0
+            duration = (time.time() - start) * 1000
+
+            if success:
+                # Verify on device
+                verify = subprocess.run(
+                    ["ssh", "-i", keyfile, f"{self.device}", "[ -f /tmp/test_transfer.txt ] && echo ok"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10
+                )
+                success = "ok" in verify.stdout
+
+                # Cleanup
+                subprocess.run(
+                    ["ssh", "-i", keyfile, f"{self.device}", "rm /tmp/test_transfer.txt"],
+                    timeout=10
+                )
+
+            return SSHTest(
+                name="File Transfer (SCP)",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=success,
+                duration_ms=duration,
+                error=None if success else result.stderr.strip()
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="File Transfer (SCP)",
+                mode=ConnectionMode.DIRECT,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+        finally:
+            test_file.unlink(missing_ok=True)
+
+    # ========================================================================
+    # Tunneling Tests
+    # ========================================================================
+
+    def test_ssh_tunnel(self, keyfile: Optional[str] = None) -> SSHTest:
+        """Test SSH tunneling"""
+        self.log("Testing SSH tunneling...")
+
+        if keyfile is None:
+            keyfile = f"{os.path.expanduser('~')}/.hackit/ssh/keys/id_rsa"
+
+        start = time.time()
+        try:
+            # Create tunnel
+            proc = subprocess.Popen(
+                ["ssh", "-i", keyfile, "-L", "2222:localhost:22",
+                 "-N", f"{self.device}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+
+            time.sleep(2)  # Wait for tunnel
+
+            # Test tunnel
+            result = subprocess.run(
+                ["timeout", "5", "bash", "-c", "cat < /dev/null > /dev/tcp/localhost/2222"],
+                capture_output=True
+            )
+
+            success = result.returncode == 0
+            duration = (time.time() - start) * 1000
+
+            # Cleanup
+            proc.terminate()
+            proc.wait(timeout=5)
+
+            return SSHTest(
+                name="SSH Tunneling",
+                mode=ConnectionMode.TUNNEL,
+                auth=AuthMethod.PUBKEY,
+                success=success,
+                duration_ms=duration,
+                error=None if success else "Tunnel not responding"
+            )
+        except Exception as e:
+            duration = (time.time() - start) * 1000
+            return SSHTest(
+                name="SSH Tunneling",
+                mode=ConnectionMode.TUNNEL,
+                auth=AuthMethod.PUBKEY,
+                success=False,
+                duration_ms=duration,
+                error=str(e)
+            )
+
+    # ========================================================================
+    # Run all tests
+    # ========================================================================
+
+    def run_all_tests(self, keyfile: Optional[str] = None, password: Optional[str] = None) -> List[SSHTest]:
+        """Run all SSH validation tests"""
+        self.log("Starting comprehensive SSH validation...")
+        self.log(f"Target device: {self.device}")
+
+        tests = [
+            self.test_connectivity(),
+            self.test_ssh_port_open(),
+            self.test_ssh_banner(),
+            self.test_pubkey_auth(keyfile),
+            self.test_password_auth(password) if password else None,
+            self.test_command_execution(keyfile),
+            self.test_privileged_execution(keyfile),
+            self.test_file_transfer(keyfile),
+            self.test_ssh_tunnel(keyfile),
+        ]
+
+        # Filter out None results
+        self.results = [t for t in tests if t is not None]
+
+        # Summary
+        passed = sum(1 for t in self.results if t.success)
+        total = len(self.results)
+
+        self.log(f"\n{'='*60}")
+        self.log(f"SSH Validation Complete: {passed}/{total} tests passed")
+        self.log(f"{'='*60}\n")
+
+        return self.results
+
+    def print_results(self):
+        """Print formatted test results"""
+        print(f"\n{'='*70}")
+        print(f"SSH Validation Results - {self.device}")
+        print(f"{'='*70}\n")
+
+        for test in self.results:
+            status = "✓ PASS" if test.success else "✗ FAIL"
+            print(f"{status} | {test.name:45} | {test.duration_ms:7.1f}ms")
+
+            if test.output:
+                print(f"      Output: {test.output}")
+            if test.error and not test.success:
+                print(f"      Error:  {test.error}")
+            print()
+
+        # Summary
+        passed = sum(1 for t in self.results if t.success)
+        total = len(self.results)
+        pct = (passed / total * 100) if total > 0 else 0
+
+        print(f"{'='*70}")
+        print(f"Summary: {passed}/{total} tests passed ({pct:.1f}%)")
+        print(f"{'='*70}\n")
+
+    def export_results(self, format_type: str = "json") -> str:
+        """Export results in various formats"""
+        if format_type == "json":
+            data = {
+                "device": self.device,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "tests": [
+                    {
+                        "name": t.name,
+                        "mode": t.mode.value,
+                        "auth": t.auth.value,
+                        "success": t.success,
+                        "duration_ms": t.duration_ms,
+                        "error": t.error,
+                        "output": t.output
+                    }
+                    for t in self.results
+                ],
+                "summary": {
+                    "passed": sum(1 for t in self.results if t.success),
+                    "total": len(self.results),
+                    "pass_rate": sum(1 for t in self.results if t.success) / len(self.results) if self.results else 0
+                }
+            }
+            return json.dumps(data, indent=2)
+        else:
+            return "Unsupported format"
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="SSH Validation & Testing Framework - Real device connectivity testing"
+    )
+
+    parser.add_argument("--device", default="root@localhost", help="Device SSH target")
+    parser.add_argument("--keyfile", help="SSH private key file")
+    parser.add_argument("--password", help="SSH password for testing")
+    parser.add_argument("--cache", help="Custom cache directory")
+    parser.add_argument("--export", choices=["json"], help="Export results format")
+    parser.add_argument("--output", help="Output file for results")
+
+    args = parser.parse_args()
+
+    validator = SSHValidator(args.device, args.cache)
+    results = validator.run_all_tests(args.keyfile, args.password)
+
+    validator.print_results()
+
+    if args.export:
+        output = validator.export_results(args.export)
+
+        if args.output:
+            with open(args.output, 'w') as f:
+                f.write(output)
+            print(f"Results exported to: {args.output}\n")
+        else:
+            print(output)
+
+    # Exit with success only if all tests passed
+    passed = sum(1 for t in results if t.success)
+    total = len(results)
+
+    sys.exit(0 if passed == total else 1)
+
+if __name__ == "__main__":
+    main()

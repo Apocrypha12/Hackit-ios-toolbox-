@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""
+hackit-explorer -- Interactive single-page HTML explorer for a forensics/
+directory.
+
+Reads all CSV files, embeds them as JSON, and produces one self-contained
+HTML file with:
+  * Sidebar list of every artifact
+  * Live full-text search across every row of every artifact
+  * Sortable/filterable tables
+  * Row-level detail view
+  * Per-artifact row counts
+
+Usage:
+  hackit-explorer <forensics_dir> [--out FILE]
+"""
+import argparse, csv, html, json, sys
+from pathlib import Path
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-explorer")
+    ap.add_argument("forensics_dir")
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+    src = Path(args.forensics_dir)
+    if not src.is_dir(): print(f"[-] Not a dir: {src}"); sys.exit(1)
+    out = Path(args.out) if args.out else src / "explorer.html"
+
+    artifacts = {}
+    for p in sorted(src.glob("*.csv")):
+        with p.open(encoding="utf-8", newline="") as f:
+            r = csv.reader(f); hdr = next(r, None); rows = list(r)
+        if hdr:
+            artifacts[p.stem] = {"header": hdr, "rows": rows}
+
+    data_json = json.dumps(artifacts, ensure_ascii=False)
+    total_rows = sum(len(a["rows"]) for a in artifacts.values())
+
+    tpl = r"""<!DOCTYPE html><html><head><meta charset='utf-8'>
+<title>Explorer — %%TITLE%%</title>
+<style>
+* { box-sizing: border-box; }
+body { font-family: -apple-system,sans-serif; margin: 0; height: 100vh;
+       display: grid; grid-template-columns: 280px 1fr; color: #222; }
+#sidebar { background: #263238; color: #cfd8dc; overflow-y: auto; padding: 12px; }
+#sidebar h1 { color: white; font-size: 16px; margin: 6px 0 12px; }
+#sidebar input { width: 100%%; padding: 6px; margin-bottom: 10px;
+                 background: #37474f; border: none; color: #eceff1;
+                 border-radius: 3px; }
+#sidebar ul { list-style: none; padding: 0; margin: 0; }
+#sidebar li { padding: 6px 8px; cursor: pointer; border-radius: 3px;
+              display: flex; justify-content: space-between; }
+#sidebar li:hover { background: #37474f; }
+#sidebar li.active { background: #0288d1; color: white; }
+#sidebar li .count { color: #b0bec5; font-size: 11px; }
+
+#main { overflow: auto; padding: 20px; }
+#main h2 { margin-top: 0; border-bottom: 2px solid #444; padding-bottom: 6px; }
+#search-status { color: #666; margin-bottom: 10px; font-size: 13px; }
+table { border-collapse: collapse; width: 100%%; font-size: 13px; }
+th, td { border: 1px solid #ddd; padding: 5px 8px; text-align: left;
+         vertical-align: top; max-width: 400px;
+         overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+th { background: #eceff1; cursor: pointer; user-select: none; position: sticky; top: 0; }
+tr:nth-child(even) { background: #f5f5f5; }
+tr:hover { background: #fffde7; }
+tr.match mark { background: yellow; padding: 0 2px; }
+td.expanded { white-space: normal; word-break: break-word; }
+</style></head><body>
+<div id='sidebar'>
+  <h1>Explorer</h1>
+  <input id='q' type='search' placeholder='Search everything...'>
+  <ul id='list'></ul>
+</div>
+<div id='main'>
+  <h2 id='title'>Select an artifact</h2>
+  <div id='search-status'></div>
+  <div id='table'></div>
+</div>
+<script>
+const DATA = %%DATA%%;
+const list = document.getElementById('list');
+const table = document.getElementById('table');
+const title = document.getElementById('title');
+const status = document.getElementById('search-status');
+const q = document.getElementById('q');
+let current = null;
+let globalMatches = null;
+
+function render() {
+  list.innerHTML = '';
+  const names = Object.keys(DATA).sort();
+  for (const n of names) {
+    const li = document.createElement('li');
+    const cnt = (globalMatches && globalMatches[n] != null)
+        ? globalMatches[n] : DATA[n].rows.length;
+    li.innerHTML = "<span>" + n + "</span><span class='count'>" + cnt + "</span>";
+    li.onclick = () => { current = n; show(n); };
+    if (n === current) li.classList.add('active');
+    list.appendChild(li);
+  }
+}
+
+function show(name) {
+  const a = DATA[name];
+  title.textContent = name + " (" + a.rows.length + " rows)";
+  const term = q.value.trim().toLowerCase();
+  const filtered = term
+      ? a.rows.filter(r => r.some(c => (c||"").toLowerCase().includes(term)))
+      : a.rows;
+  status.textContent = term
+      ? filtered.length + " / " + a.rows.length + " rows matching \"" + term + "\""
+      : a.rows.length + " rows";
+  let h = "<table><thead><tr>";
+  for (const col of a.header) h += "<th>" + col + "</th>";
+  h += "</tr></thead><tbody>";
+  for (const row of filtered.slice(0, 5000)) {
+    h += "<tr>";
+    for (const cell of row) {
+      let c = (cell||"").toString();
+      if (term) {
+        const re = new RegExp("(" + term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + ")", "gi");
+        c = c.replace(re, "<mark>$1</mark>");
+      }
+      h += "<td onclick='this.classList.toggle(\"expanded\")'>" + c + "</td>";
+    }
+    h += "</tr>";
+  }
+  if (filtered.length > 5000) h += "<tr><td colspan='" + a.header.length +
+      "'>(showing first 5000 of " + filtered.length + ")</td></tr>";
+  h += "</tbody></table>";
+  table.innerHTML = h;
+  render();
+}
+
+q.oninput = () => {
+  const term = q.value.trim().toLowerCase();
+  if (!term) { globalMatches = null; render(); if (current) show(current); return; }
+  globalMatches = {};
+  for (const n in DATA) {
+    globalMatches[n] = DATA[n].rows.filter(
+        r => r.some(c => (c||"").toLowerCase().includes(term))).length;
+  }
+  render();
+  if (current) show(current);
+};
+
+render();
+</script></body></html>"""
+    html_out = (tpl.replace("%%TITLE%%", html.escape(src.name))
+                    .replace("%%DATA%%", data_json))
+    out.write_text(html_out)
+    print(f"[+] Wrote {out} ({len(artifacts)} artifacts, {total_rows} total rows)")
+    print(f"[i] Open with: xdg-open {out}")
+
+if __name__ == "__main__":
+    main()

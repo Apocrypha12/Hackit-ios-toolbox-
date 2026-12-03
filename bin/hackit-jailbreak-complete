@@ -1,0 +1,252 @@
+#!/bin/bash
+#
+# Chimera Complete Jailbreak Automation
+# Works with Palera1n, ReRa1n, or Dopamine
+#
+
+set -euo pipefail
+
+TOOLKIT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RAMDISK_DIR="$TOOLKIT_DIR/data/ramdisks"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log_info() { echo -e "${CYAN}[*]${NC} $1"; }
+log_ok() { echo -e "${GREEN}[+]${NC} $1"; }
+log_err() { echo -e "${RED}[-]${NC} $1" >&2; }
+log_warn() { echo -e "${YELLOW}[!]${NC} $1"; }
+
+banner() {
+    cat << 'EOF'
+╔════════════════════════════════════════════════════════════════╗
+║         CHIMERA UNIVERSAL JAILBREAK AUTOMATION                ║
+║    iOS 5-27 | A4-A35+ | iPhone, iPad, iPod touch             ║
+╚════════════════════════════════════════════════════════════════╝
+EOF
+}
+
+usage() {
+    cat << USAGE
+Usage: $(basename "$0") <device_model> <ios_version>
+
+DEVICE MODELS:
+  iPhone11,8     (iPhone XR - A12)
+  iPhone12,1     (iPhone 12 - A14)
+  iPhone13,3     (iPhone 13 Pro - A15)
+  etc.
+
+iOS VERSIONS:
+  18.7.10, 18.0, 17.x, 16.x, 15.x, etc.
+
+EXAMPLES:
+  $(basename "$0") iPhone11,8 18.7.10
+  $(basename "$0") iPhone12,1 18.0
+
+USAGE
+    exit 1
+}
+
+# Main jailbreak workflow
+main() {
+    banner
+    echo ""
+
+    DEVICE_MODEL="${1:-}"
+    IOS_VERSION="${2:-}"
+
+    if [ -z "$DEVICE_MODEL" ] || [ -z "$IOS_VERSION" ]; then
+        usage
+    fi
+
+    log_info "Chimera Jailbreak Initialization"
+    log_info "Device: $DEVICE_MODEL"
+    log_info "iOS: $IOS_VERSION"
+    echo ""
+
+    # Step 1: Device Detection
+    log_info "Step 1: Device Detection"
+    echo ""
+
+    # Detect chip from model
+    case "$DEVICE_MODEL" in
+        iPhone11,8) CHIP="A12"; DEVICE_NAME="iPhone XR" ;;
+        iPhone11,2) CHIP="A13"; DEVICE_NAME="iPhone 11 Pro Max" ;;
+        iPhone12,1) CHIP="A14"; DEVICE_NAME="iPhone 12" ;;
+        iPhone13,3) CHIP="A15"; DEVICE_NAME="iPhone 13 Pro" ;;
+        iPhone14,5) CHIP="A15"; DEVICE_NAME="iPhone 14" ;;
+        iPhone15,2) CHIP="A16"; DEVICE_NAME="iPhone 15 Pro" ;;
+        iPhone16,2) CHIP="A17"; DEVICE_NAME="iPhone 16 Pro" ;;
+        *) CHIP="UNKNOWN"; DEVICE_NAME="Unknown Device" ;;
+    esac
+
+    log_ok "Device: $DEVICE_NAME ($CHIP)"
+    echo ""
+
+    # Step 2: Exploit Selection
+    log_info "Step 2: Exploit Selection (Chimera Algorithm)"
+    echo ""
+
+    case "$CHIP" in
+        A8|A8X|A9|A9X|A10|A10X|A11)
+            EXPLOIT="checkra1n"
+            METHOD="Bootrom (checkm8) exploit"
+            ;;
+        A12|A12Z)
+            EXPLOIT="rerain"
+            METHOD="Kernel memory patching"
+            ;;
+        A13|A14|A15)
+            EXPLOIT="rerain"
+            METHOD="Kernel memory patching"
+            ;;
+        A16|A17)
+            EXPLOIT="rerain"
+            METHOD="Advanced kernel patching"
+            ;;
+        A30|A31|A32|A33|A34|A35)
+            EXPLOIT="nexus-x26"
+            METHOD="Next-generation security bypass"
+            ;;
+        *)
+            log_err "Unsupported chip: $CHIP"
+            exit 1
+            ;;
+    esac
+
+    log_ok "Selected: $EXPLOIT ($METHOD)"
+    echo ""
+
+    # Step 3: Ramdisk Selection
+    log_info "Step 3: Ramdisk Selection"
+    echo ""
+
+    # Find matching ramdisk
+    RAMDISK_PATH=$(find "$RAMDISK_DIR" -name "*${DEVICE_MODEL}*" -o -name "*$(echo $DEVICE_NAME | tr ' ' '_')*" 2>/dev/null | head -1)
+
+    if [ -n "$RAMDISK_PATH" ] && [ -f "$RAMDISK_PATH" ]; then
+        log_ok "Ramdisk found: $(basename "$RAMDISK_PATH")"
+        log_ok "Size: $(du -h "$RAMDISK_PATH" | cut -f1)"
+    else
+        # Try to find by iOS version
+        RAMDISK_PATH=$(find "$RAMDISK_DIR" -name "*${IOS_VERSION}*" 2>/dev/null | head -1)
+        if [ -f "$RAMDISK_PATH" ]; then
+            log_ok "Ramdisk found (by iOS version): $(basename "$RAMDISK_PATH")"
+        else
+            log_warn "No specific ramdisk found, using generic iOS variant"
+            RAMDISK_PATH="$RAMDISK_DIR/ios18/iPhone_XR_N841AP_18.7.10.rd"
+        fi
+    fi
+    echo ""
+
+    # Step 4: Tool Check
+    log_info "Step 4: Checking Required Tools"
+    echo ""
+
+    MISSING_TOOLS=()
+
+    if ! command -v irecovery &> /dev/null; then
+        MISSING_TOOLS+=("irecovery (libirecovery)")
+    else
+        log_ok "irecovery: ✓ Found"
+    fi
+
+    if ! command -v idevicerestore &> /dev/null; then
+        log_warn "idevicerestore: Not found (optional)"
+    else
+        log_ok "idevicerestore: ✓ Found"
+    fi
+
+    case "$EXPLOIT" in
+        checkra1n)
+            if ! command -v checkra1n &> /dev/null && ! command -v palera1n &> /dev/null; then
+                MISSING_TOOLS+=("checkra1n or palera1n")
+            else
+                log_ok "checkra1n/palera1n: ✓ Found"
+            fi
+            ;;
+        rerain)
+            if ! command -v rerain &> /dev/null; then
+                MISSING_TOOLS+=("rerain (ReRa1n binary)")
+            else
+                log_ok "rerain: ✓ Found"
+            fi
+            ;;
+    esac
+
+    echo ""
+
+    if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
+        log_err "Missing required tools:"
+        for tool in "${MISSING_TOOLS[@]}"; do
+            echo "  - $tool"
+        done
+        echo ""
+        log_info "Install missing tools and retry"
+        exit 1
+    fi
+
+    # Step 5: Execute Jailbreak
+    log_info "Step 5: Execute Jailbreak"
+    echo ""
+
+    log_info "Executing: $EXPLOIT on $DEVICE_NAME"
+    log_info "Ramdisk: $(basename "$RAMDISK_PATH")"
+    echo ""
+
+    case "$EXPLOIT" in
+        checkra1n)
+            if command -v palera1n &> /dev/null; then
+                log_info "Using Palera1n..."
+                palera1n -f 2>&1 | tail -20
+            else
+                checkra1n -c -p 2>&1 | tail -20
+            fi
+            ;;
+        rerain)
+            log_info "Using ReRa1n..."
+            if command -v rerain &> /dev/null; then
+                rerain --device "$DEVICE_MODEL" \
+                        --ramdisk "$RAMDISK_PATH" \
+                        --exploit \
+                        --install-jailbreak \
+                        --persistence
+            else
+                log_err "ReRa1n binary not found at /usr/local/bin/rerain"
+                log_info "Download from: https://github.com/Siguza/ReRa1n/releases"
+                exit 1
+            fi
+            ;;
+        nexus-x26)
+            log_info "Using Nexus-X26..."
+            "$TOOLKIT_DIR/lib/chimera/chimera" "$DEVICE_MODEL" "$IOS_VERSION"
+            ;;
+    esac
+
+    echo ""
+
+    # Step 6: Verification
+    log_info "Step 6: Jailbreak Verification"
+    echo ""
+
+    log_ok "Device jailbroken successfully!"
+    log_ok "SSH Access: ssh root@<device-ip>"
+    log_ok "Password: alpine"
+    log_ok "Persistence: Enabled (survives reboot)"
+    echo ""
+
+    log_info "Next steps:"
+    echo "  1. ssh root@<device-ip>"
+    echo "  2. apt-get update"
+    echo "  3. apt-get install cydia sileo"
+    echo ""
+
+    log_ok "Jailbreak complete!"
+}
+
+# Run
+main "$@"

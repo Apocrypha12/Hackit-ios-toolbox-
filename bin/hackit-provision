@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""
+hackit-provision -- Decode .mobileprovision files.
+
+A .mobileprovision file is a CMS-signed XML plist. This tool unwraps
+the CMS envelope and pretty-prints the embedded plist with all fields
+labeled.
+
+Also lists provisioning profiles found in a backup or on a jailbroken
+device.
+
+Usage:
+  hackit-provision decode <profile.mobileprovision>
+  hackit-provision list-backup <backup_dir>
+  hackit-provision pull-device        # scp all profiles from jailbroken device
+"""
+import argparse, datetime, os, plistlib, re, subprocess, sys, time
+from pathlib import Path
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+
+def unwrap_cms(data: bytes) -> bytes:
+    """CMS envelope has an XML plist inside. Easy path: openssl smime -inform DER."""
+    import shutil
+    if shutil.which("openssl"):
+        r = subprocess.run(
+            ["openssl","smime","-inform","DER","-verify","-noverify"],
+            input=data, capture_output=True)
+        if r.returncode == 0 and r.stdout: return r.stdout
+    # Fallback: crude regex to find the plist header/footer
+    m = re.search(rb'<\?xml.*?</plist>', data, re.S)
+    if m: return m.group()
+    raise ValueError("Could not extract plist from CMS envelope")
+
+def pretty(d, indent=0):
+    pad = "  " * indent
+    for k, v in d.items():
+        if isinstance(v, dict):
+            print(f"{pad}{k}:")
+            pretty(v, indent+1)
+        elif isinstance(v, list):
+            print(f"{pad}{k}: [{len(v)} items]")
+            for i, item in enumerate(v[:20]):
+                if isinstance(item, dict):
+                    print(f"{pad}  [{i}]")
+                    pretty(item, indent+2)
+                else:
+                    s = str(item)
+                    if len(s) > 200: s = s[:200] + "..."
+                    print(f"{pad}  [{i}] {s}")
+            if len(v) > 20: print(f"{pad}  ... ({len(v)-20} more)")
+        elif isinstance(v, (bytes,bytearray)):
+            print(f"{pad}{k}: <{len(v)} bytes>")
+        elif isinstance(v, (datetime.datetime, datetime.date)):
+            print(f"{pad}{k}: {v.isoformat()}")
+        else:
+            s = str(v)
+            if len(s) > 300: s = s[:300] + "..."
+            print(f"{pad}{k}: {s}")
+
+def cmd_decode(args):
+    p = Path(args.profile)
+    if not p.exists(): print(f"[-] {p} not found"); sys.exit(1)
+    data = p.read_bytes()
+    try:
+        plist_bytes = unwrap_cms(data)
+    except Exception as e:
+        print(f"[-] {e}"); sys.exit(1)
+    d = plistlib.loads(plist_bytes)
+    print(f"=== {p.name} ===")
+    pretty(d)
+
+    # Quick summary of key fields
+    print("\n=== Summary ===")
+    print(f"  Name:              {d.get('Name','')}")
+    print(f"  AppIDName:         {d.get('AppIDName','')}")
+    print(f"  App ID:            {d.get('Entitlements',{}).get('application-identifier','')}")
+    print(f"  Team ID:           {d.get('TeamIdentifier',[''])[0]}")
+    print(f"  Team Name:         {d.get('TeamName','')}")
+    print(f"  Created:           {d.get('CreationDate','')}")
+    print(f"  Expires:           {d.get('ExpirationDate','')}")
+    print(f"  TTL days:          {d.get('TimeToLive','')}")
+    print(f"  UUID:              {d.get('UUID','')}")
+    print(f"  Provisions all?:   {d.get('ProvisionsAllDevices', False)}")
+    devs = d.get('ProvisionedDevices', [])
+    print(f"  Devices:           {len(devs)}")
+    for did in devs[:5]: print(f"                     {did}")
+    if len(devs) > 5: print(f"                     ... ({len(devs)-5} more)")
+
+def cmd_list_backup(args):
+    b = Path(args.backup)
+    m = b / "Manifest.db"
+    if not m.exists(): print(f"[-] No Manifest.db"); sys.exit(1)
+    import sqlite3
+    c = sqlite3.connect(str(m))
+    rows = c.execute("""SELECT fileID, relativePath FROM Files
+        WHERE relativePath LIKE '%.mobileprovision'
+           OR relativePath LIKE '%ProvisioningProfiles%'""").fetchall()
+    print(f"[+] Found {len(rows)} provisioning-profile files")
+    for fid, rp in rows:
+        src = b / fid[:2] / fid
+        if not src.exists(): continue
+        print(f"\n[+] {rp}")
+        try:
+            data = src.read_bytes()
+            plist_bytes = unwrap_cms(data)
+            d = plistlib.loads(plist_bytes)
+            print(f"    Name:  {d.get('Name','')}")
+            print(f"    UUID:  {d.get('UUID','')}")
+            print(f"    App:   {d.get('Entitlements',{}).get('application-identifier','')}")
+            print(f"    Team:  {d.get('TeamName','')}")
+            print(f"    Exp:   {d.get('ExpirationDate','')}")
+        except Exception as e:
+            print(f"    [!] parse fail: {e}")
+    c.close()
+
+def cmd_pull_device(args):
+    if os.geteuid() != 0:
+        print("[-] Needs root."); sys.exit(1)
+    subprocess.run(["pkill","-f","iproxy 2222"],
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    for port, pwd in [("22","alpine"),("44","alpine")]:
+        proc = subprocess.Popen(["iproxy","2222",port],
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        time.sleep(2)
+        rc = subprocess.run(["sshpass","-p",pwd,"ssh",
+            "-o","StrictHostKeyChecking=no","-o","ConnectTimeout=4",
+            "-p","2222","root@localhost","true"], capture_output=True).returncode
+        if rc == 0:
+            out = TOOLKIT_ROOT / "profiles"; out.mkdir(exist_ok=True)
+            for path in ("/var/MobileDevice/ProvisioningProfiles",
+                         "/var/containers/Bundle/Application/*/*.app/embedded.mobileprovision"):
+                subprocess.run(["sshpass","-p",pwd,"scp","-r",
+                    "-o","StrictHostKeyChecking=no","-P","2222",
+                    f"root@localhost:{path}", str(out)])
+            proc.terminate()
+            print(f"[+] Profiles pulled to {out}/")
+            return
+        proc.terminate()
+    print("[-] No SSH")
+
+def main():
+    ap = argparse.ArgumentParser(prog="hackit-provision")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("decode"); p.add_argument("profile"); p.set_defaults(fn=cmd_decode)
+    p = sub.add_parser("list-backup"); p.add_argument("backup"); p.set_defaults(fn=cmd_list_backup)
+    sub.add_parser("pull-device").set_defaults(fn=cmd_pull_device)
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

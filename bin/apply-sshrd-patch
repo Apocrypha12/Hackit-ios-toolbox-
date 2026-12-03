@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""
+Apply defensive patches to tools/SSHRD_Script/sshrd.sh so the trustcache
+lookup on iOS 15/16 iPad IPSWs doesn't crash when BuildIdentities:0
+doesn't have RestoreRamDisk.Info.Path (common on A9X/A10X iPads).
+
+Idempotent: safe to run multiple times.
+Called automatically by 'hackit update' after any SSHRD refresh.
+"""
+import pathlib, sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+S = ROOT / "tools" / "SSHRD_Script" / "sshrd.sh"
+
+if not S.exists():
+    print("[!] SSHRD_Script not installed; nothing to patch.")
+    sys.exit(0)
+
+s = S.read_text()
+
+patches = [
+    # 1) pzb fetch of trustcache (Linux) -- try BuildIdentities:0 then :1, skip if missing
+    ('../"$oscheck"/pzb -g Firmware/"$(../Linux/PlistBuddy BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" | sed \'s/"//g\')".trustcache "$ipswurl"',
+     '''RD_PATH=$(../Linux/PlistBuddy BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    [ -z "$RD_PATH" ] && RD_PATH=$(../Linux/PlistBuddy BuildManifest.plist -c "Print BuildIdentities:1:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    if [ -n "$RD_PATH" ]; then
+        ../"$oscheck"/pzb -g "Firmware/${RD_PATH}.trustcache" "$ipswurl" || echo "[warn] No trustcache for this build; continuing without it."
+    else
+        echo "[warn] Could not locate RestoreRamDisk path in BuildManifest; skipping trustcache."
+    fi'''),
+
+    # 2) img4 convert of trustcache (Linux) -- only if file was actually fetched
+    ('''"$oscheck"/img4 -i work/"$(Linux/PlistBuddy work/BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" | sed 's/"//g')".trustcache -o sshramdisk/trustcache.img4 -M work/IM4M -T rtsc''',
+     '''RD_PATH=$(Linux/PlistBuddy work/BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    [ -z "$RD_PATH" ] && RD_PATH=$(Linux/PlistBuddy work/BuildManifest.plist -c "Print BuildIdentities:1:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    if [ -n "$RD_PATH" ] && [ -f "work/${RD_PATH}.trustcache" ]; then
+        "$oscheck"/img4 -i "work/${RD_PATH}.trustcache" -o sshramdisk/trustcache.img4 -M work/IM4M -T rtsc
+    else
+        echo "[warn] Skipping trustcache img4 (no trustcache fetched for this build)."
+    fi'''),
+
+    # 3) ramdisk.dmg extraction (Linux) -- fallback to BuildIdentities:1
+    ('''"$oscheck"/img4 -i work/"$(Linux/PlistBuddy work/BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" | sed 's/"//g')" -o work/ramdisk.dmg''',
+     '''RD_PATH=$(Linux/PlistBuddy work/BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    [ -z "$RD_PATH" ] && RD_PATH=$(Linux/PlistBuddy work/BuildManifest.plist -c "Print BuildIdentities:1:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    if [ -n "$RD_PATH" ] && [ -f "work/${RD_PATH}" ]; then
+        "$oscheck"/img4 -i "work/${RD_PATH}" -o work/ramdisk.dmg
+    else
+        echo "[error] Cannot locate RestoreRamDisk in BuildManifest for this build."; exit 1
+    fi'''),
+
+    # 4) pzb fetch of the ramdisk file itself (Linux)
+    ('''    ../"$oscheck"/pzb -g "$(../Linux/PlistBuddy BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" | sed 's/"//g')" "$ipswurl"''',
+     '''    RD_PATH=$(../Linux/PlistBuddy BuildManifest.plist -c "Print BuildIdentities:0:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    [ -z "$RD_PATH" ] && RD_PATH=$(../Linux/PlistBuddy BuildManifest.plist -c "Print BuildIdentities:1:Manifest:RestoreRamDisk:Info:Path" 2>/dev/null | sed 's/"//g')
+    if [ -n "$RD_PATH" ]; then
+        ../"$oscheck"/pzb -g "$RD_PATH" "$ipswurl"
+    else
+        echo "[error] Cannot locate RestoreRamDisk path. IPSW build not compatible."
+        exit 1
+    fi'''),
+]
+
+applied = 0
+for old, new in patches:
+    if old in s:
+        s = s.replace(old, new)
+        applied += 1
+
+if applied:
+    S.write_text(s)
+    print(f"[+] Applied {applied} SSHRD_Script patches for iPad/iOS 16 trustcache handling.")
+else:
+    # Check if already patched
+    if "RD_PATH=" in s:
+        print("[i] SSHRD_Script already patched.")
+    else:
+        print("[!] Patches didn't apply -- script structure may have changed upstream.")
