@@ -162,22 +162,22 @@ static int do_boot(const struct pa_opts *o, const char *work)
 
     uint8_t sepnonce[32];
     size_t snlen = 0;
+    int sep_from_device = 0;
     {
         const struct irecv_device_info *info = irecv_get_device_info(cli);
         if (info && info->sep_nonce && info->sep_nonce_size
             && info->sep_nonce_size <= sizeof(sepnonce)) {
             memcpy(sepnonce, info->sep_nonce, info->sep_nonce_size);
             snlen = info->sep_nonce_size;
-        } else if (RAND_bytes(sepnonce, (int)sizeof(sepnonce)) == 1) {
-            snlen = sizeof(sepnonce);
+            sep_from_device = 1;
         } else {
-            log_warn("no SepNonce available; signing without SEP");
+            log_warn("no SepNonce from device; signing without SEP");
         }
     }
 
     const char *comps[4];
     size_t ci = 0;
-    if (snlen) comps[ci++] = "SEP";
+    if (snlen && sep_from_device) comps[ci++] = "SEP";
     comps[ci++] = "iBSS";
     comps[ci++] = "iBEC";
     comps[ci] = NULL;

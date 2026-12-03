@@ -107,13 +107,13 @@ CHIP_DB_CANARY_BIN = tests/chip_db_canary.bin
 # ------------------------------------------------------------------ #
 
 TEST_UNITS  = src/device/chip_db.c src/bypass/bypass.c src/util/log.c \
-              src/util/env_config.c
+              src/util/env_config.c src/trust/trustcache.c
 
 # Sections linked by both `make test` (hw-independent) and `make test-mocks`.
 TEST_SECT_CORE = tests/test_main.c tests/test_parsing.c tests/test_chip_db.c \
                  tests/test_bypass_probe.c tests/test_constants.c \
                  tests/test_cert_extract.c tests/test_signer.c \
-                 tests/test_env_config.c
+                 tests/test_env_config.c tests/test_trustcache.c
 
 # Sections that require the mocked hardware libraries -- only used by
 # `make test-mocks`.  Include stub definitions of their entry points in
@@ -132,7 +132,7 @@ test: $(TEST_TARGET)
 
 # The hw-independent target replaces the mock-only sections with empty
 # stubs so run_tests still finds run_ramdisk_tests / run_ssh_jailbreak_tests.
-$(TEST_TARGET): $(TEST_SECT_CORE) $(TEST_UNITS) tests/mock_section_stubs.c src/trust/trustcache.c tests/test_trustcache.c
+$(TEST_TARGET): $(TEST_SECT_CORE) $(TEST_UNITS) tests/mock_section_stubs.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LIBS)
 
 # ------------------------------------------------------------------ #

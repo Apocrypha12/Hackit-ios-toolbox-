@@ -184,6 +184,7 @@ int patch_apply(const char *target, const struct patch_set *s, int dry_run)
         if (f) {
             for (size_t i = 0; i < s->n_ops; i++) {
                 const struct patch_op *op = &s->ops[i];
+                if (op->replace_len == 0) continue;
                 uint8_t *buf = malloc(op->replace_len);
                 if (!buf) { already = 0; break; }
                 fseek(f, (long)op->offset, SEEK_SET);
