@@ -1,0 +1,8 @@
+build/
+ipsw/
+diff/
+captures/
+*.ipsw
+*.log
+report.md
+patches/*.plist.bak

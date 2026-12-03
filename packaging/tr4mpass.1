@@ -1,0 +1,47 @@
+.TH TR4MPASS 1 "2026" "hackit" "User Commands"
+.SH NAME
+tr4mpass \- iOS bootchain exploitation and activation engine
+.SH SYNOPSIS
+.B tr4mpass
+.I command
+[\fB--json\fR] [\fB--dry-run\fR] [\fB--reveal\fR] [\fB--verbose\fR] [\fB--yes\fR] [args]
+.SH COMMANDS
+.TP
+.B preflight --udid \fIudid\fR
+Classify the device and decide whether Path A can work. Run before DFU.
+.TP
+.B bypass --udid \fIudid\fR --ipsw \fIipsw\fR [--record \fIplist\fR] [--resume] [--dry-run]
+Exploit, boot the ramdisk, patch the daemon, write the record. Resumable.
+.TP
+.B rollback --udid \fIudid\fR
+Restore the daemon from .bak and remove the injected record.
+.TP
+.B verify-activation --udid \fIudid\fR
+Report activation state. Exit 0 only when Activated.
+.TP
+.B patch-apply --target \fIbin\fR --build \fIbuild\fR [--dry-run]
+Apply a version-pinned patch table.
+.TP
+.B patch-gen --old \fIbin\fR --new \fIbin\fR --build \fIbuild\fR --out \fIplist\fR
+Diff two binaries into a table for review.
+.TP
+.B devices
+Enumerate attached devices.
+.TP
+.B health
+Check the host: udev, usbmuxd, toolchain, disk, entropy.
+.TP
+.B setup
+Idempotent host preparation.
+.TP
+.B report --udid \fIudid\fR [--out \fIfile\fR]
+Generate a finding document from state and log.
+.SH EXIT STATUS
+0 ok, 2 usage, 3 preflight, 4 device, 5 exploit, 6 tss, 7 boot, 8 ssh,
+9 patch, 10 record, 11 interrupted, 12 internal.
+.SH FILES
+.I ~/.config/hackit/config
+defaults. Env overrides as HACKIT_\fIKEY\fR.
+.SH SEE ALSO
+.BR idevicerestore (1),
+.BR irecovery (1)

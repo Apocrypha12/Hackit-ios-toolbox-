@@ -1,0 +1,11 @@
+Third-party components
+
+gaster (0x7ff)          MIT       checkm8 engine, preferred backend
+libirecovery            LGPL-2.1  USB/DFU transport
+libimobiledevice        LGPL-2.1  lockdown, mobileactivation
+libplist                LGPL-2.1  plist handling
+img4tool / libgeneral   MIT       IMG4 wrap/unwrap
+checkm8                 (axi0mX)  original exploit, payload lineage
+
+The arm64 payload in build/payload.c is fetched at build time from gaster and
+is not vendored; see payload/fetch.sh.

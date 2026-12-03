@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=hackit
+Comment=iOS device research and activation toolkit
+Exec=hackit-gui
+Icon=phone
+Terminal=false
+Categories=Development;Security;
+Keywords=iOS;DFU;checkm8;activation;
